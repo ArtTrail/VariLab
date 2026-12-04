@@ -8,6 +8,7 @@
         x:Class="VariLab.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Icon="avares://VariLab/Assets/VariLab.ico"
+        Title="{Binding Title}"
         Width="1300" Height="900"
         MinWidth="1100" MinHeight="700">
 
@@ -16,18 +17,28 @@
         <!-- ── Menu bar ─────────────────────────────────────────────────── -->
         <Menu DockPanel.Dock="Top">
             <MenuItem Header="_Tools">
-                <MenuItem Header="Batch Process…"
-                          Click="OnBatchProcessClick"/>
+                <MenuItem Header="Automator"
+                          Click="OnAutomatorClick"/>
+                <MenuItem Header="Settings"
+                          Click="OnSettingsClick"/>
                 <MenuItem Header="Diagnostics"
                           Click="OnDiagnosticsClick"/>
             </MenuItem>
             <MenuItem Header="_Help">
+                <MenuItem Header="Quick Start"
+                          Click="OnQuickStartClick"/>
                 <MenuItem Header="User Guide"
                           Click="OnUserGuideClick"/>
+                <MenuItem Header="Save User Guide as PDF"
+                          Click="OnUserGuidePdfClick"/>
                 <MenuItem Header="Revision History"
                           Click="OnRevisionHistoryClick"/>
+                <Separator/>
                 <MenuItem Header="Check for Updates"
                           Command="{Binding CheckForUpdatesCommand}"/>
+                <MenuItem Header="Previous Versions"
+                          Click="OnPreviousVersionsClick"/>
+                <Separator/>
                 <MenuItem Header="Submit Feedback"
                           Click="OnBugReportClick"/>
                 <Separator/>
@@ -35,6 +46,17 @@
                           Click="OnAboutClick"/>
             </MenuItem>
         </Menu>
+
+        <!-- ── Header banner: logo + title, bigger than just the window/taskbar icon ── -->
+        <Border DockPanel.Dock="Top" Padding="16,10,16,10">
+            <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                <Image Source="avares://VariLab/Assets/VariLab_logo.png" Width="104" Height="104"/>
+                <StackPanel VerticalAlignment="Center" Spacing="0">
+                    <TextBlock Classes="title" Text="VariLab"/>
+                    <TextBlock Classes="hint" Text="Variable Star Photometry and Period Analysis"/>
+                </StackPanel>
+            </StackPanel>
+        </Border>
 
         <!-- ── Update banner: available ─────────────────────────────────── -->
         <Border DockPanel.Dock="Top"
@@ -95,17 +117,6 @@
             </StackPanel>
         </Border>
 
-        <!-- ── Header banner: logo + title, bigger than just the window/taskbar icon ── -->
-        <Border DockPanel.Dock="Top" Padding="16,10,16,10">
-            <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
-                <Image Source="avares://VariLab/Assets/VariLab_logo.png" Width="104" Height="104"/>
-                <StackPanel VerticalAlignment="Center" Spacing="0">
-                    <TextBlock Classes="title" Text="VariLab"/>
-                    <TextBlock Classes="hint" Text="Standalone stellar-variability companion to TransitLab"/>
-                </StackPanel>
-            </StackPanel>
-        </Border>
-
         <!-- ── Separator ────────────────────────────────────────────────── -->
         <Rectangle DockPanel.Dock="Top"
                    Height="1"
@@ -120,8 +131,8 @@
         </Border>
 
         <!-- ── Tab control ──────────────────────────────────────────────── -->
-        <!-- Tab index: Data=0, Comp Stars=1, Photometry=2, Results=3 -->
-        <TabControl x:Name="MainTabs">
+        <!-- Tab index: Data=0, Comp Stars=1, Photometry=2, Results=3, Period Analysis=4 -->
+        <TabControl x:Name="MainTabs" SelectedIndex="{Binding SelectedTabIndex}">
 
             <TabItem Header="   Data   ">
                 <tabs:DataView DataContext="{Binding Data}"/>
@@ -137,6 +148,14 @@
 
             <TabItem Header="   Results   ">
                 <tabs:ResultsView DataContext="{Binding Results}"/>
+            </TabItem>
+
+            <TabItem Header="   Period Analysis   ">
+                <tabs:PeriodAnalysisView DataContext="{Binding PeriodAnalysis}"/>
+            </TabItem>
+
+            <TabItem Header="   Transforms   ">
+                <tabs:TransformsView DataContext="{Binding Transforms}"/>
             </TabItem>
 
         </TabControl>

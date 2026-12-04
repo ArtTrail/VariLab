@@ -8,7 +8,10 @@
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="16" Spacing="14">
 
-            <TextBlock Classes="h2" Text="Results — Period Search &amp; Export"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Results — Period Search &amp; Export" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Results tab" HelpText="Runs automatically when Photometry finishes, and writes a VariLab_Results folder: the AAVSO Extended Format report, the Stellar Variability plot, an Excel report, a labeled field image, and a CompDiagnostics folder (one CSV and plot per star) for checking individual comps.&#10;&#10;Period search: a quick single-run period estimate with a phase-folded plot; Re-run Period Search or Fold at a period you choose. For multi-night periods use the Period Analysis tab.&#10;&#10;Apply color transformation: uses this filter's calibration from the Transforms tab and marks the AAVSO records TRANS=YES.&#10;&#10;Vet Magnitude: compares each run's median magnitude with AAVSO AID observations in the same band and with the target's Gaia magnitude transformed to that band.&#10;&#10;Crowding flags: comps whose brightness follows the seeing, a sign of light from a neighboring star."/>
+            </StackPanel>
             <TextBlock Classes="hint" TextWrapping="Wrap"
                        Text="Runs automatically as soon as Photometry finishes. AAVSO Extended Format, Stellar Variability PNG, and an Excel report are saved automatically too — no export button needed. A CompDiagnostics subfolder is also written alongside them, with one CSV (JD/Mag/Weight/Airmass/Flux/PeakADU/Background/FWHM_X/FWHM_Y/FWHM_Mean) and one quick-look PNG per star — the target plus every comp — for checking whether a light curve's trend is isolated to one comp or shared across the ensemble."/>
 
@@ -26,6 +29,11 @@
 
             <TextBlock Classes="hint" Text="{Binding Status}" TextWrapping="Wrap"/>
             <TextBlock Classes="hint" Text="{Binding Summary}" TextWrapping="Wrap" IsVisible="{Binding Summary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            <!-- Issue #38 -->
+            <CheckBox Content="Apply color transformation (TRANS=YES)" IsChecked="{Binding ApplyTransform}"
+                      ToolTip.Tip="Uses the calibration for this filter from the Transforms tab library: adds T × (target BP−RP − mean comp BP−RP) to the exported magnitudes and marks the AAVSO records TRANS=YES, with the details in NOTES."/>
+            <TextBlock Classes="hint" Text="{Binding TransformStatus}" TextWrapping="Wrap"
+                       IsVisible="{Binding TransformStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             <TextBlock Text="{Binding CrowdingFlagsSummary}" TextWrapping="Wrap" FontWeight="Bold" Foreground="#c98a00"
                        IsVisible="{Binding CrowdingFlagsSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
 
@@ -51,7 +59,16 @@
             <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,8,0,0">
                 <Button Classes="toolbar" Content="View Stellar Variability PNG" Command="{Binding ViewPngCommand}"
                         IsEnabled="{Binding LastVariabilityPngPath, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+                <Button Classes="toolbar" Content="Vet Magnitude" Command="{Binding CheckAidCommand}"
+                        IsEnabled="{Binding !IsVettingAid}"/>
+                <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsVettingAid}" Width="120" Height="4" VerticalAlignment="Center"/>
             </StackPanel>
+            <TextBlock Classes="hint" TextWrapping="Wrap" FontFamily="Consolas"
+                       Text="{Binding AidVettingSummary}"
+                       IsVisible="{Binding AidVettingSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            <TextBlock Classes="hint" TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="Checks each run's median magnitude against AAVSO AID observations in the same band and against the target's Gaia magnitude transformed to that band (Gaia covers bands AID has no data in; ±~0.05 mag). Vets Aperture and PSF together when both have run this session, and stamps the result into each run's PNG, Excel, and an AID_Vetting.txt."
+                       IsVisible="{Binding AidVettingSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
 
         </StackPanel>
     </ScrollViewer>

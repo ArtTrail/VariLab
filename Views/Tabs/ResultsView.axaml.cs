@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
 using System;
@@ -8,6 +9,11 @@ namespace VariLab.Views.Tabs;
 
 public partial class ResultsView : UserControl
 {
+    // Number of plot viewer windows currently open, so a second one (e.g. the PSF PNG opened right
+    // after the Aperture PNG by "View Stellar Variability PNG") cascades instead of landing exactly
+    // on top of the first — otherwise the user can't tell there are two.
+    private int _openViewers;
+
     public ResultsView()
     {
         InitializeComponent();
@@ -34,6 +40,7 @@ public partial class ResultsView : UserControl
         // Issue #24 — pop-up plots open at half the previous size (image is Stretch=Uniform, so it
         // just renders smaller; the window is still resizable to enlarge). Caps halved 1200→600 /
         // 900→450 to match.
+        int cascadeIndex = _openViewers;
         var win = new Window
         {
             Title                 = System.IO.Path.GetFileName(path),
@@ -43,8 +50,20 @@ public partial class ResultsView : UserControl
             Content               = new ScrollViewer { Content = image },
         };
 
+        _openViewers++;
+        win.Closed += (_, _) => { if (_openViewers > 0) _openViewers--; };
+
         if (owner is not null) win.Show(owner);
         else win.Show();
+
+        // Offset each subsequent viewer down-right from the centered first one so stacked plots
+        // (Aperture + PSF) are both visible and individually grabbable. Done after Show() so the
+        // CenterOwner position is already resolved, then nudged.
+        if (cascadeIndex > 0)
+        {
+            int off = cascadeIndex * 36;
+            win.Position = new PixelPoint(win.Position.X + off, win.Position.Y + off);
+        }
 
         return Task.CompletedTask;
     }

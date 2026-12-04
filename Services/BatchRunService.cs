@@ -28,22 +28,55 @@ public static class BatchRunService
     private static string SanitizeForPath(string s) =>
         string.Concat(s.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
 
+    /// <summary>One target of a batch. Manual = run with the comps and photometry settings saved
+    /// while configuring it (no new comp selection); Auto = look up, select comps and measure
+    /// automatically, as before.</summary>
+    public sealed record BatchJob(string Name, bool Manual,
+        BatchSetupService.CompSnapshot? Comps = null, BatchSetupService.PhotometrySnapshot? Photometry = null);
+
+    /// <summary>How Auto targets size the aperture: "Auto" (1.7 x FWHM), "Fixed" (Multiplier x FWHM,
+    /// annulus following, never closer than 3-5 x FWHM), or "Sweep" (measure SweepMultipliers plus Auto
+    /// and use the size with the least target point-to-point scatter — ApertureSweepService.PickBest).</summary>
+    public sealed record AutoApertureOptions(string Mode, double Multiplier, IReadOnlyList<double> SweepMultipliers)
+    {
+        public string Describe() => Mode switch
+        {
+            "Fixed" => $"fixed {Multiplier:0.##} x FWHM",
+            "Sweep" => $"Aperture Sweep of " +
+                       (SweepMultipliers.Count > 6
+                           ? $"{SweepMultipliers.Min():0.0#}–{SweepMultipliers.Max():0.0#} ({SweepMultipliers.Count} sizes)"
+                           : string.Join(", ", SweepMultipliers.Select(m => m.ToString("0.##")))) +
+                       " x FWHM (+ 1.0 and Auto), lowest target point-to-point scatter within 0.10 mag of the 1.0 x level",
+            _ => "Auto (1.7 x FWHM)",
+        };
+    }
+
+    /// <summary>Auto-only batch (the original call): every target selected automatically.</summary>
+    public static Task RunAsync(string inputDirectory, string resultsBaseDirectory, IReadOnlyList<string> targetNames,
+        bool runAperture, bool runPsfFit, string filterCode, string? aavsoObserverCode, int maxCompStars,
+        IProgress<string> progress, CancellationToken ct, Func<string, Task>? onPlotProduced = null,
+        Action<int, int, string>? onTargetStart = null) =>
+        RunAsync(inputDirectory, resultsBaseDirectory, targetNames.Select(n => new BatchJob(n, false)).ToList(),
+            runAperture, runPsfFit, filterCode, aavsoObserverCode, maxCompStars, progress, ct, onPlotProduced, onTargetStart);
+
     public static async Task RunAsync(
         string inputDirectory,
         string resultsBaseDirectory,
-        IReadOnlyList<string> targetNames,
-        bool runAperture,
-        bool runPsfFit,
+        IReadOnlyList<BatchJob> jobs,
+        bool runAperture,                 // Auto targets
+        bool runPsfFit,                   // Auto targets
         string filterCode,
         string? aavsoObserverCode,
         int maxCompStars,
         IProgress<string> progress,
         CancellationToken ct,
-        Func<string, Task>? onPlotProduced = null)
+        Func<string, Task>? onPlotProduced = null,
+        Action<int, int, string>? onTargetStart = null,
+        AutoApertureOptions? autoAperture = null)
     {
-        var data       = new DataViewModel();
+        var data       = new DataViewModel(autoDetectTarget: false);   // no OBJECT-header lookup racing the batch's own
         var compStars  = new CompStarsViewModel(data);
-        var photometry = new PhotometryViewModel(data, compStars);
+        var photometry = new PhotometryViewModel(data, compStars) { PersistSizing = false };
         var results    = new ResultsViewModel(data, compStars, photometry);
 
         // Results is run explicitly per-mode in the per-target loop below (via
@@ -56,7 +89,7 @@ public static class BatchRunService
 
         // Without this, Cancel only ever took effect at the next target boundary (the
         // ThrowIfCancellationRequested() below) — each ViewModel's Run() spins up its own
-        // private CancellationTokenSource with no link to this method's ct, so cancelling a
+        // private CancellationTokenSource with no link to this method's ct, so canceling a
         // batch mid-target (e.g. partway through a 900-frame PSF Fit run) previously did
         // nothing until that whole target finished. Linking both here makes Cancel interrupt
         // whichever stage is actually in flight.
@@ -68,6 +101,21 @@ public static class BatchRunService
         // fires many times per second during PSF Fit), there'd otherwise be no way to tell which
         // target a given progress line belongs to.
         var currentTarget = "";
+
+        // Issue #58: batch-level milestones (target x of y, resolved, lookup failed, skipped,
+        // done) went ONLY to the in-app Progress Log via progress.Report — never to the
+        // diagnostics .log file, whose only batch-run content is the raw per-frame
+        // [Stone]/[PsfFit] lines. So a finished batch (or one whose last target failed early,
+        // before any engine line) looked exactly like a hang in the file: its last line was a
+        // mid-target engine entry with nothing after it. Mirror each milestone into the session
+        // log too, so the file is self-contained and a completed run is visibly complete. The
+        // per-frame Status relays below stay in-app only (they'd flood the file and the engine
+        // already logs its own progress there).
+        void Milestone(string msg)
+        {
+            progress.Report(msg);
+            SessionLogService.Write($"[Batch] {msg.Trim()}");
+        }
 
         // CompStarsViewModel.Run()/PhotometryViewModel.Run() already update their own Status
         // property live (frame-by-frame for PSF Fit) — that's what the Comp Stars/Photometry
@@ -122,49 +170,100 @@ public static class BatchRunService
         // now that any auto-detect has had time to run, so it always wins as the final value.
         data.FilterCode = filterCode;
 
-        foreach (var rawName in targetNames)
+        // Issue #54 — a mixed-band input folder blends filters into one light curve. In a headless
+        // batch there's no Data-tab banner to see it, so record it as a milestone (in-app Progress
+        // Log + diagnostics file). The batch still runs — the operator may intend it — but it's no
+        // longer silent. Scanned directly here (header-only) rather than reading data's async
+        // auto-detect, whose scan may not have finished by the time the wait loop above returns.
+        var batchFilters = FitsHeaderService.GetDistinctFilters(inputDirectory);
+        if (batchFilters.Count > 1)
+            Milestone($"⚠  Mixed-filter input folder ({batchFilters.Count}: {string.Join(", ", batchFilters)}) " +
+                      "— all bands will be combined into each target's light curve.");
+
+        // Pre-filter blanks so the "x of y" count (issue #32) matches the real number of
+        // targets actually processed, and the index stays contiguous.
+        var list = jobs.Where(j => j.Name.Trim().Length > 0).ToList();
+        var names = list.Select(j => j.Name.Trim()).ToList();
+        // the sizing every Auto target uses: the Photometry tab's remembered (Settings) sizing
+        var autoSizing = photometry.TakeBatchSnapshot();
+        for (int ti = 0; ti < names.Count; ti++)
         {
             ct.ThrowIfCancellationRequested();
-            var targetName = rawName.Trim();
-            if (string.IsNullOrWhiteSpace(targetName)) continue;
+            var job = list[ti];
+            var targetName = names[ti];
             currentTarget = targetName;
 
-            progress.Report($"=== {targetName} ===");
+            onTargetStart?.Invoke(ti + 1, names.Count, targetName);   // issue #32: "Target x of y" + per-target timer reset
+            Milestone($"=== {targetName}  ({ti + 1} of {names.Count}) ===");
 
             var targetDir = Path.Combine(resultsBaseDirectory, SanitizeForPath(targetName));
             Directory.CreateDirectory(targetDir);
             data.OutputDirectory = targetDir;
             data.OutputDirUserSet = true;
 
-            data.TargetName = targetName;
-            await data.LookUpCoordinatesCommand.ExecuteAsync(null);
-            if (!data.TargetResolved)
+            bool doAperture = runAperture, doPsf = runPsfFit;
+            if (job.Manual && job.Comps is { } saved && job.Photometry is { } ph)
             {
-                progress.Report($"  lookup failed: {data.Status}");
-                FailureReportService.Write(targetDir, targetName, "N/A", inputDirectory, "Data", data.Status);
-                continue;
+                // Manual target: the position, comps and settings saved while configuring it.
+                data.ApplyTargetSnapshot(saved.Target);
+                compStars.RestoreBatchSnapshot(saved);
+                photometry.ApplyBatchSnapshot(ph);
+                doAperture = ph.IsAperture; doPsf = ph.IsPsfFit;
+                Milestone($"  Manual: saved comps ({saved.IncludedCount} included, saved {saved.SavedUtc.ToLocalTime():yyyy-MM-dd HH:mm}); {ph.Describe()}");
+                if (compStars.Rows.Count(r => r.Selected && r.IsIncluded) == 0)
+                {
+                    Milestone("  skipped photometry: the saved setup has no included comp");
+                    continue;
+                }
             }
-            progress.Report($"  {data.Status}");
-
-            await compStars.RunCommand.ExecuteAsync(null);
-            if (compStars.Stars.Count == 0)
+            else
             {
-                progress.Report("  skipped photometry: no usable comp stars");
-                continue;
+                if (job.Manual) Milestone("  ⚠ Manual target without a saved setup — running it automatically");
+                var sz = autoAperture switch
+                {
+                    { Mode: "Fixed" } a => autoSizing with { ApertureManual = true, ApertureMultiplier = a.Multiplier, AnnulusFollowsAperture = true },
+                    { Mode: "Auto" } or { Mode: "Sweep" } => autoSizing with { ApertureManual = false },
+                    _ => autoSizing,
+                };
+                photometry.ApplyBatchSnapshot(sz with { IsAperture = runAperture, IsPsfFit = runPsfFit });
+                data.TargetName = targetName;
+                await data.LookUpCoordinatesCommand.ExecuteAsync(null);
+                if (!data.TargetResolved)
+                {
+                    Milestone($"  lookup failed: {data.Status}");
+                    FailureReportService.Write(targetDir, targetName, "N/A", inputDirectory, "Data", data.Status);
+                    continue;
+                }
+                Milestone($"  Auto: {data.Status}");
+
+                await compStars.RunCommand.ExecuteAsync(null);
+                if (compStars.Stars.Count == 0)
+                {
+                    Milestone("  skipped photometry: no usable comp stars");
+                    continue;
+                }
+                if (autoAperture is { Mode: "Sweep" } sw && doAperture)
+                {
+                    Milestone($"  Aperture Sweep: {sw.Describe()}…");
+                    var sweepProgress = new Progress<string>(m => progress.Report($"  {currentTarget}  Sweep: {m}"));
+                    var chosen = await photometry.AutoSweepAsync(sw.SweepMultipliers, sweepProgress, ct, targetDir);
+                    Milestone(chosen is null ? "  Aperture Sweep: no size could be chosen — using Auto (1.7 x FWHM)" : $"  Aperture Sweep: {chosen}");
+                }
+                else if (autoAperture is not null && doAperture) Milestone($"  Aperture: {autoAperture.Describe()}");
             }
 
             // IsAperture/IsPsfFit stopped being mutually exclusive when the interactive tab
             // gained "run both" support (issue #9) — Batch still wants exactly one mode per
             // RunCommand call, so both flags are set explicitly every time rather than relying
             // on the old auto-reset-the-other-one behavior that no longer exists.
-            if (runAperture)
+            if (doAperture)
             {
                 photometry.IsAperture = true;
                 photometry.IsPsfFit   = false;
                 await photometry.RunCommand.ExecuteAsync(null);
                 await RunResultsAndMaybePopupAsync(results, onPlotProduced);
             }
-            if (runPsfFit)
+            if (doPsf)
             {
                 photometry.IsAperture = false;
                 photometry.IsPsfFit   = true;
@@ -172,7 +271,7 @@ public static class BatchRunService
                 await RunResultsAndMaybePopupAsync(results, onPlotProduced);
             }
 
-            progress.Report($"=== {targetName} done ===");
+            Milestone($"=== {targetName} done ===");
         }
     }
 

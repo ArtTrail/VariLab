@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,10 +27,263 @@ public partial class PhotometryViewModel : ViewModelBase
     /// matching property on CompStarsViewModel for the full rationale.</summary>
     public CancellationToken? ExternalCancellationToken { get; set; }
 
+    /// <summary>Issue #34 — pre-run Sensor/Detector confirmation. Wired by the view to a dialog;
+    /// null (e.g. a headless caller) skips the popup. Returns false to abort the run.</summary>
+    public Func<SensorSettingsService.RunSummary, Task<bool>>? ConfirmSensorSettingsAsync { get; set; }
+
     public PhotometryViewModel(DataViewModel data, CompStarsViewModel compStars)
     {
         _data      = data;
         _compStars = compStars;
+
+        // Issue #72 — restore the last-used aperture sizing (Auto unless the user chose Manual).
+        var cfg = ConfigService.Current;
+        _loadingSizing        = true;
+        ApertureManual        = cfg.ApertureManual;
+        ApertureMultiplier    = cfg.ApertureMultiplier > 0 ? cfg.ApertureMultiplier : PhotometryService.DefaultApertureMultiplier;
+        AnnulusFollowsAperture = cfg.AnnulusFollowsAperture;
+        AnnulusInnerX         = cfg.AnnulusInnerX > 0 ? cfg.AnnulusInnerX : 3.0 / 1.7;
+        AnnulusOuterX         = cfg.AnnulusOuterX > 0 ? cfg.AnnulusOuterX : 5.0 / 1.7;
+        _loadingSizing        = false;
+        UpdateSizingPreview();
+    }
+
+    // ── Issue #72: aperture sizing (Auto default, Manual override) ─────────────────────
+    private bool _loadingSizing;
+
+    /// <summary>false = Auto (original sizing, 1.7x reference FWHM); true = Manual multiplier.</summary>
+    [ObservableProperty] private bool   _apertureManual;
+    /// <summary>Aperture radius as a multiple of the reference-frame comp-median FWHM.</summary>
+    [ObservableProperty] private double _apertureMultiplier = PhotometryService.DefaultApertureMultiplier;
+    /// <summary>true = sky annulus scales with the aperture (recommended); false = Advanced inner/outer.</summary>
+    [ObservableProperty] private bool   _annulusFollowsAperture = true;
+    /// <summary>Advanced: annulus inner/outer radius as multiples of the aperture radius.</summary>
+    [ObservableProperty] private double _annulusInnerX = 3.0 / 1.7;
+    [ObservableProperty] private double _annulusOuterX = 5.0 / 1.7;
+
+    /// <summary>The reference FWHM measured by the most recent Aperture run (px), used to preview
+    /// what a Manual multiplier means in pixels before the next run. Null before any run.</summary>
+    [ObservableProperty] private double? _lastSizingFwhmPx;
+    /// <summary>Live preview of the sizing in pixels, from the last run's reference FWHM.</summary>
+    [ObservableProperty] private string _sizingPreview = "";
+    /// <summary>What the most recent Aperture run actually used (sizing mode + px), for exports.</summary>
+    [ObservableProperty] private string _lastSizingSummary = "";
+    /// <summary>Non-empty when the last Aperture run used the clipped-mean sky (quantized sky).</summary>
+    [ObservableProperty] private string _lastSkyNote = "";
+
+    /// <summary>The sizing the next Aperture run will use.</summary>
+    public PhotometryService.ApertureSizing CurrentSizing() =>
+        !ApertureManual
+            ? PhotometryService.ApertureSizing.Auto
+            : new PhotometryService.ApertureSizing(true, ApertureMultiplier, AnnulusFollowsAperture,
+                                                   AnnulusInnerX, AnnulusOuterX);
+
+    partial void OnApertureManualChanged(bool value)         => SizingChanged();
+    partial void OnApertureMultiplierChanged(double value)   => SizingChanged();
+    partial void OnAnnulusFollowsApertureChanged(bool value) => SizingChanged();
+    partial void OnAnnulusInnerXChanged(double value)        => SizingChanged();
+    partial void OnAnnulusOuterXChanged(double value)        => SizingChanged();
+    partial void OnLastSizingFwhmPxChanged(double? value)    => UpdateSizingPreview();
+
+    /// <summary>false for the headless Batch Process graph: a target's saved sizing is applied to
+    /// it without overwriting the Photometry tab's remembered (Settings) sizing.</summary>
+    public bool PersistSizing { get; set; } = true;
+
+    // ── Batch Process (Manual mode) ──────────────────────────────────────────────────────
+    [ObservableProperty] private string _batchConfigText = "";
+    public bool IsBatchConfiguring => !string.IsNullOrEmpty(BatchConfigText);
+    partial void OnBatchConfigTextChanged(string value) => OnPropertyChanged(nameof(IsBatchConfiguring));
+    public Action? SavePhotometryToBatchRequested { get; set; }
+
+    [RelayCommand]
+    private void SavePhotometryToBatch()
+    {
+        if (!IsAperture && !IsPsfFit) { Status = "Check at least one of Aperture / PSF Fit before saving."; return; }
+        SavePhotometryToBatchRequested?.Invoke();
+    }
+
+    public BatchSetupService.PhotometrySnapshot TakeBatchSnapshot() =>
+        new(IsAperture, IsPsfFit, ApertureManual, ApertureMultiplier, AnnulusFollowsAperture, AnnulusInnerX, AnnulusOuterX);
+
+    public void ApplyBatchSnapshot(BatchSetupService.PhotometrySnapshot s)
+    {
+        IsAperture = s.IsAperture; IsPsfFit = s.IsPsfFit;
+        ApertureMultiplier = s.ApertureMultiplier;
+        AnnulusInnerX = s.AnnulusInnerX; AnnulusOuterX = s.AnnulusOuterX;
+        AnnulusFollowsAperture = s.AnnulusFollowsAperture;
+        ApertureManual = s.ApertureManual;
+    }
+
+    private void SizingChanged()
+    {
+        UpdateSizingPreview();
+        if (_loadingSizing || !PersistSizing) return;
+        var cfg = ConfigService.Current;
+        cfg.ApertureManual         = ApertureManual;
+        cfg.ApertureMultiplier     = ApertureMultiplier;
+        cfg.AnnulusFollowsAperture = AnnulusFollowsAperture;
+        cfg.AnnulusInnerX          = AnnulusInnerX;
+        cfg.AnnulusOuterX          = AnnulusOuterX;
+        ConfigService.Save();
+    }
+
+    private void UpdateSizingPreview()
+    {
+        var sizing = CurrentSizing();
+        if (LastSizingFwhmPx is not > 0)
+        {
+            SizingPreview = ApertureManual
+                ? $"Aperture = {ApertureMultiplier:0.##} x reference FWHM (measured at the start of the run)."
+                : "Auto: aperture = 1.7 x reference FWHM, annulus = 3x / 5x FWHM (measured at the start of the run).";
+            return;
+        }
+        var (ap, ai, ao) = PhotometryService.ComputeApertureSizes(LastSizingFwhmPx, sizing);
+        SizingPreview = $"With the last run's reference FWHM ({LastSizingFwhmPx:F2} px): aperture {ap:F1} px, " +
+                        $"annulus {ai:F1}-{ao:F1} px";
+    }
+
+    /// <summary>Issue #73 — set by the view to open the Aperture Sweep window.</summary>
+    public Action<ApertureSweepViewModel>? OpenApertureSweepFunc { get; set; }
+
+    /// <summary>Issue #73 — opens the Aperture Sweep for the current dataset, using exactly the
+    /// target position (incl. #61 proper-motion correction) and comp list a normal run would use.</summary>
+    [RelayCommand]
+    private void OpenApertureSweep()
+    {
+        if (OpenApertureSweepFunc is null) return;
+        if (!CoordinateParser.TryParseRa(_data.TargetRaText, out var ra) ||
+            !CoordinateParser.TryParseDec(_data.TargetDecText, out var dec))
+        {
+            Status = "Aperture Sweep: enter target RA/Dec on the Data tab first.";
+            return;
+        }
+        var comps = _compStars.Rows
+            .Where(r => r.Selected && r.IsIncluded && r.Source is not null)
+            .Select(r => new PhotometryService.CompStarRef(
+                r.Source!.Ra, r.Source.Dec, r.Source.Mag, $"{r.Label} ({r.Source.CatalogSource})"))
+            .ToList();
+        if (comps.Count < 2)
+        {
+            Status = "Aperture Sweep: run Comp Stars first (needs at least 2 comparison stars).";
+            return;
+        }
+        if (_compStars.TargetRaCorrected is { } corrRa && _compStars.TargetDecCorrected is { } corrDec)
+        {
+            ra = corrRa;
+            dec = corrDec;
+        }
+        var vm = new ApertureSweepViewModel(_data.InputDirectory, ra, dec, comps, _data.TargetName, _data.FilterCode,
+            AnnulusFollowsAperture, AnnulusInnerX, AnnulusOuterX,
+            applyMultiplier: m =>
+            {
+                if (double.IsNaN(m)) { ApertureManual = false; return; }
+                ApertureMultiplier = m;
+                ApertureManual = true;
+            });
+        OpenApertureSweepFunc(vm);
+    }
+
+    /// <summary>Unattended Aperture Sweep (Batch / Automator): measures the target and comps at each
+    /// multiplier (plus Auto), picks a size with ApertureSweepService.PickBest, writes the sweep table
+    /// as CSV into <paramref name="csvDir"/> (if given), and sets this tab's sizing to the chosen size.
+    /// Returns a one-line summary, or null when no size could be chosen (sizing left unchanged).</summary>
+    public async Task<string?> AutoSweepAsync(IReadOnlyList<double> multipliers, IProgress<string>? progress,
+        CancellationToken ct, string? csvDir = null)
+    {
+        if (!CoordinateParser.TryParseRa(_data.TargetRaText, out var ra) || !CoordinateParser.TryParseDec(_data.TargetDecText, out var dec))
+            return null;
+        if (_compStars.TargetRaCorrected is { } cr && _compStars.TargetDecCorrected is { } cd) { ra = cr; dec = cd; }
+        var comps = _compStars.Rows.Where(r => r.Selected && r.IsIncluded && r.Source is not null)
+            .Select(r => new PhotometryService.CompStarRef(r.Source!.Ra, r.Source.Dec, r.Source.Mag, $"{r.Label} ({r.Source.CatalogSource})"))
+            .ToList();
+        if (comps.Count < 2) return null;
+        var sizings = new List<PhotometryService.ApertureSizing> { PhotometryService.ApertureSizing.Auto };
+        // 1.0 x FWHM is always measured: it is the level guard's reference (ApertureSweepService).
+        sizings.AddRange(multipliers.Append(ApertureSweepService.GuardReferenceMultiplier).Distinct().OrderBy(m => m)
+            .Select(m => new PhotometryService.ApertureSizing(true, m, AnnulusFollowsAperture, AnnulusInnerX, AnnulusOuterX)));
+        var results = await PhotometryService.RunApertureSweepAsync(_data.InputDirectory, ra, dec, comps, sizings, progress, ct);
+        var rows = sizings.Select((z, k) => ApertureSweepService.BuildRow(z, results[k])).ToList();
+        if (csvDir is not null)
+            try
+            {
+                Directory.CreateDirectory(csvDir);
+                var safe = string.Concat(_data.TargetName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+                File.WriteAllText(Path.Combine(csvDir, $"{safe}_ApertureSweep_{DateTime.Now:yyyyMMdd_HHmmss}.csv"),
+                    ApertureSweepService.ToCsv(rows, _data.TargetName, _data.FilterCode));
+            }
+            catch { }
+        var best = ApertureSweepService.PickBest(rows);
+        var refMag = ApertureSweepService.GuardReferenceMag(rows);
+        string table = string.Join("; ", rows.Select(r => $"{r.Sizing} {r.AperturePx:F1}px target p2p {r.Target?.PointToPointMag:0.0000} level {r.TargetMedianMag:0.000}" +
+            (ApertureSweepService.FailsLevelGuard(r, refMag) ? " (excluded: level more than 0.10 mag off 1.0 × FWHM — neighbor light)" : "") +
+            $" comps {r.CompMedianLinResid:0.0000} ({r.FramesUsed}/{r.FramesTotal})"));
+        SessionLogService.Write($"[ApertureSweep] {_data.TargetName} (automatic): {table}");
+        if (best is null) return null;
+        if (best.IsAuto) ApertureManual = false;
+        else { ApertureMultiplier = best.Multiplier; ApertureManual = true; }
+        var excluded = rows.Where(r => ApertureSweepService.FailsLevelGuard(r, refMag)).Select(r => r.Sizing).ToList();
+        return $"sweep chose {best.Sizing} ({best.AperturePx:F1} px; target point-to-point scatter {best.Target?.PointToPointMag * 1000:0.0} mmag, {best.FramesUsed}/{best.FramesTotal} frames)" +
+               (excluded.Count > 0 ? $"; {string.Join(", ", excluded)} not considered: level more than 0.10 mag off the 1.0 × FWHM level (neighbor light)" : "");
+    }
+
+    /// <summary>Set by the view to open the Aperture Preview window.</summary>
+    public Action<AperturePreviewViewModel>? OpenAperturePreviewFunc { get; set; }
+
+    /// <summary>Opens the Aperture Preview: the aperture and annulus at true scale around the
+    /// target and every included comp, on the frame a run sizes from, with the same target
+    /// position (incl. proper-motion correction) and comp list a run uses.</summary>
+    [RelayCommand]
+    private void OpenAperturePreview()
+    {
+        if (OpenAperturePreviewFunc is null) return;
+        if (!CoordinateParser.TryParseRa(_data.TargetRaText, out var ra) ||
+            !CoordinateParser.TryParseDec(_data.TargetDecText, out var dec))
+        {
+            Status = "Aperture Preview: enter target RA/Dec on the Data tab first.";
+            return;
+        }
+        if (_compStars.TargetRaCorrected is { } corrRa && _compStars.TargetDecCorrected is { } corrDec)
+        {
+            ra = corrRa;
+            dec = corrDec;
+        }
+        var comps = _compStars.Rows
+            .Where(r => r.Selected && r.IsIncluded && r.Source is not null)
+            .Select(r => new PhotometryService.CompStarRef(
+                r.Source!.Ra, r.Source.Dec, r.Source.Mag, string.IsNullOrWhiteSpace(r.Name) ? r.Label ?? "" : $"{r.Label}  {r.Name}"))
+            .ToList();
+        var vm = new AperturePreviewViewModel(this, _data.TargetName, _compStars.FieldCatalog);
+        OpenAperturePreviewFunc(vm);
+        _ = vm.LoadAsync(_data.InputDirectory, ra, dec, comps);
+    }
+
+    // ── Run Log ──────────────────────────────────────────────────────────────────────────
+    /// <summary>Live log of the current/last run: every progress message (each frame, every line
+    /// the PSF engine prints) and the run's [Photometry] session-log lines, time-stamped. Shown on
+    /// the tab and in the pop-out log window. Capped so a very long PSF run stays responsive.</summary>
+    public ObservableCollection<string> LogLines { get; } = new();
+    private const int MaxLogLines = 5000;
+
+    /// <summary>Set by the view to open the Run Log in its own window.</summary>
+    public Action? PopOutLogFunc { get; set; }
+    [RelayCommand] private void PopOutLog() => PopOutLogFunc?.Invoke();
+
+    private void AppendLog(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        foreach (var part in text.Replace("\r", "").Split('\n'))
+        {
+            if (string.IsNullOrWhiteSpace(part)) continue;
+            LogLines.Add($"[{DateTime.Now:HH:mm:ss}]  {part.TrimEnd()}");
+        }
+        while (LogLines.Count > MaxLogLines) LogLines.RemoveAt(0);
+    }
+
+    /// <summary>Drops the session log's own "[HH:mm:ss]" prefix (AppendLog adds one).</summary>
+    private static string StripTimestamp(string line)
+    {
+        var t = line.TrimStart();
+        return t.StartsWith('[') && t.Length > 10 && t[9] == ']' ? t[10..].TrimStart() : t;
     }
 
     [ObservableProperty] private bool   _isRunning = false;
@@ -82,7 +336,7 @@ public partial class PhotometryViewModel : ViewModelBase
 
     /// <summary>Set by the view's code-behind to open the modal Exclude Transit popup and
     /// return the accepted per-frame excluded-flags array (parallel to the points passed in),
-    /// or null if the user cancelled.</summary>
+    /// or null if the user canceled.</summary>
     public Func<IReadOnlyList<PhotometryService.FramePoint>, string, Task<bool[]?>>? ExcludeTransitFunc { get; set; }
 
     /// <summary>Set by the view's code-behind to open the PSF Engine Setup popup.</summary>
@@ -142,8 +396,27 @@ public partial class PhotometryViewModel : ViewModelBase
             return;
         }
 
+        // Issue #61 — if comp-star selection proper-motion corrected the target to the observation
+        // epoch (a high-proper-motion target), measure at that corrected position instead of the
+        // raw catalog one, so the aperture/PSF lands on the real star. Falls through to the raw
+        // RA/Dec when no PM was available (low-PM target, or no Gaia match).
+        if (_compStars.TargetRaCorrected is { } corrRa && _compStars.TargetDecCorrected is { } corrDec)
+        {
+            ra = corrRa;
+            dec = corrDec;
+        }
+
+        // Issue #34 — show which gain/read noise this run will use (and flag any discrepancies)
+        // before starting, unless the user opted out. Skipped when no callback is wired (headless).
+        if (ConfirmSensorSettingsAsync is not null && ConfigService.Current.ShowSettingsBeforeRun)
+        {
+            var summary = SensorSettingsService.BuildRunSummary(_data.InputDirectory);
+            if (!await ConfirmSensorSettingsAsync(summary)) { Status = "Canceled."; return; }
+        }
+
         IsRunning = true;
         StartElapsedTimer();
+        LogLines.Clear();
         _cts = ExternalCancellationToken is { } externalToken
             ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
             : new CancellationTokenSource();
@@ -167,11 +440,13 @@ public partial class PhotometryViewModel : ViewModelBase
         }
         catch (OperationCanceledException)
         {
-            Status = "Cancelled.";
+            Status = "Canceled.";
+            AppendLog("Canceled.");
         }
         catch (Exception ex)
         {
             Status = $"✗  {ex.Message}";
+            AppendLog(Status);
             SessionLogService.Write($"[Photometry] Run failed: {ex}");
             ReportFailure("Photometry", $"Unhandled exception: {ex.Message}");
         }
@@ -190,14 +465,44 @@ public partial class PhotometryViewModel : ViewModelBase
         Points.Clear();
         Summary = "";
         Status  = "Starting…";
-        var progress = new Progress<string>(s => Status = s);
+        AppendLog($"── {(Mode == PhotometryMode.PsfFit ? "PSF Fit" : "Aperture")}: {_data.TargetName}, {comps.Count} comps ──");
+        // Every progress message (each frame, and every line the PSF engine prints) goes to the
+        // Run Log as well as the one-line status, plus the run's own [Photometry] session-log lines.
+        var progress = new Progress<string>(s => { Status = s; AppendLog(s); });
+        IProgress<string> sessionSink = new Progress<string>(AppendLog);   // marshals to the UI thread
+        void OnSessionLine(string line) { if (line.Contains("[Photometry]")) sessionSink.Report(StripTimestamp(line)); }
+        SessionLogService.LineWritten += OnSessionLine;
 
-        var result = await PhotometryService.RunAsync(
-            _data.InputDirectory, ra, dec, comps, Mode, progress, _cts!.Token);
+        PhotometryService.PhotometryResult result;
+        try
+        {
+            result = await PhotometryService.RunAsync(
+                _data.InputDirectory, ra, dec, comps, Mode, progress, _cts!.Token,
+                // Hand the PSF engine the target's close neighbors already found during comp-star
+                // selection (#55 follow-up) so it can skip its own slow ESA Gaia re-query. Null if
+                // comp selection's Gaia query didn't run — the engine then falls back to its own
+                // (timeout-bounded) lookup.
+                targetNeighbors: _compStars.TargetNeighbors,
+                // Issue #72 — Aperture mode only; PSF Fit ignores it.
+                apertureSizing: CurrentSizing());
+        }
+        finally { SessionLogService.LineWritten -= OnSessionLine; }
+        AppendLog(result.StatusMessage);
 
         ApertureRadiusPx = result.ApertureRadiusPx;
         AnnulusInnerPx   = result.AnnulusInnerPx;
         AnnulusOuterPx   = result.AnnulusOuterPx;
+        if (Mode == PhotometryMode.Aperture)
+        {
+            if (result.SizingFwhmPx is > 0) LastSizingFwhmPx = result.SizingFwhmPx;
+            LastSizingSummary = BuildSizingSummary(result);
+            LastSkyNote = result.SkyEstimatorNote ?? "";
+        }
+        else
+        {
+            LastSizingSummary = "";
+            LastSkyNote = "";
+        }
         Status           = result.StatusMessage;
         PerCompSeries    = result.PerCompSeries;
         TargetSeries     = result.TargetSeries;
@@ -228,6 +533,22 @@ public partial class PhotometryViewModel : ViewModelBase
         Completed?.Invoke();
     }
 
+    /// <summary>Issue #72 — one line describing the sizing a finished Aperture run used, e.g.
+    /// "Auto (1.7x FWHM): aperture 12.6 px, annulus 22.3-37.1 px, reference FWHM 7.42 px".</summary>
+    private static string BuildSizingSummary(PhotometryService.PhotometryResult r)
+    {
+        if (r.ApertureRadiusPx <= 0) return "";
+        string mode = (r.ApertureSizingNote ?? "").Replace("Aperture sizing: ", "");
+        int semi = mode.IndexOf(';');
+        if (semi >= 0) mode = mode[..semi];
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        return $"{mode}: aperture {r.ApertureRadiusPx.ToString("F1", inv)} px, annulus " +
+               $"{r.AnnulusInnerPx.ToString("F1", inv)}-{r.AnnulusOuterPx.ToString("F1", inv)} px" +
+               (r.SizingFwhmPx is > 0 ? $", reference FWHM {r.SizingFwhmPx.Value.ToString("F2", inv)} px" : "") +
+               ((r.ApertureSizingNote ?? "").Contains("plate-solve position corrected")
+                   ? "; target measured at its plate-solve position corrected by the comps (its centroid was jumping to a neighbor)" : "");
+    }
+
     [RelayCommand]
     private void Cancel() => _cts?.Cancel();
 
@@ -243,6 +564,8 @@ public partial class PhotometryViewModel : ViewModelBase
         ApertureRadiusPx = 0;
         AnnulusInnerPx   = 0;
         AnnulusOuterPx   = 0;
+        LastSizingSummary = "";
+        LastSkyNote      = "";
         HasPoints        = false;
         PerCompSeries    = null;
         TargetSeries     = null;
@@ -254,7 +577,7 @@ public partial class PhotometryViewModel : ViewModelBase
         if (!HasPoints || ExcludeTransitFunc is null) return;
 
         var accepted = await ExcludeTransitFunc(Points.ToList(), $"{_data.FilterCode}mag");
-        if (accepted is null || accepted.Length != Points.Count) return; // cancelled
+        if (accepted is null || accepted.Length != Points.Count) return; // canceled
 
         for (int i = 0; i < Points.Count; i++)
             if (Points[i].ExcludedFromTransit != accepted[i])

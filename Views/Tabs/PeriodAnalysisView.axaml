@@ -1,0 +1,368 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:VariLab.ViewModels"
+             xmlns:ctrl="using:VariLab.Views.Controls"
+             xmlns:dg="using:Avalonia.Controls"
+             x:DataType="vm:PeriodAnalysisViewModel"
+             x:Class="VariLab.Views.Tabs.PeriodAnalysisView">
+
+    <!-- BringIntoViewOnFocusChange off: a click that moved keyboard focus (e.g. back from a
+         control near the top) scrolled the page to the top on the first press of a button far
+         down, swallowing that click (Find Frequencies had to be pressed twice). -->
+    <ScrollViewer x:Name="PageScroller" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto"
+                  BringIntoViewOnFocusChange="False">
+        <StackPanel Margin="16" Spacing="14">
+
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Period Analysis  (Experimental)" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Period Analysis — how to use this tab"
+                                 HelpText="Finds a variable star's period from light-curve files you load here. It is separate from the other tabs: the Results tab already runs a quick period search on the current photometry run.&#10;&#10;Typical workflow:&#10;1. Load Files or Load Folder: one AAVSO .txt (or Report .xlsx) export per night. RR Lyrae and most pulsators need several nights.&#10;2. Pick a Preset for the kind of star (it sets a sensible period range) and a Target type.&#10;3. Click Analyze Period.&#10;4. Read the result box: is the signal significant, what period was adopted, and how confident is it (HIGH / MED / LOW)?&#10;5. Check the comparison with the published (VSX) values, the phase-folded light curve and the 2× alias fold.&#10;6. Optional: Apply Suggestion (re-runs with the suggested settings), Check for Blazhko (RR Lyrae), Find Frequencies (multiperiodic stars).&#10;7. Save Results writes a text summary and the plots. Every result is also written to the session log (Tools → Diagnostics).&#10;&#10;Hover over any control or result line for a short explanation; each section has its own [?]."/>
+            </StackPanel>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="Determines the period by three independent methods (AoV, PDM and multi-term Lomb-Scargle), adopts one by consensus, fits a Fourier light-curve model, and compares the result with the published values in VSX. Further tools below the result: a type suggestion, a Blazhko check for RR Lyrae, multi-frequency analysis for multiperiodic stars, and an irregular / aperiodic analysis for stars with no period."/>
+
+            <!-- Settings -->
+            <StackPanel Orientation="Horizontal" Spacing="16">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="Preset:" VerticalAlignment="Center"/>
+                    <ComboBox ItemsSource="{Binding Presets}" SelectedItem="{Binding SelectedPreset}" Width="280"
+                              ToolTip.Tip="The kind of variable you expect. Sets the Min/Max period range searched (e.g. RR Lyrae 0.2–1.2 d). Choose Custom to type your own range.">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:PeriodPreset"><TextBlock Text="{Binding Name}"/></DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="Target type:" VerticalAlignment="Center"/>
+                    <ComboBox ItemsSource="{Binding TargetTypes}" SelectedItem="{Binding SelectedTargetType}" Width="300"
+                              ToolTip.Tip="How to resolve a 2× period ambiguity. Pulsators: a light curve that also folds at twice the period is taken at the SHORTER (fundamental) period. Eclipsing binary: the LONGER period is kept, since two eclipses per orbit look like half the true period. Irregular / aperiodic: no period search; runs the variability and timescale analysis instead.">
+                        <ComboBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:TargetTypeOption"><TextBlock Text="{Binding Name}"/></DataTemplate>
+                        </ComboBox.ItemTemplate>
+                    </ComboBox>
+                </StackPanel>
+                <Button Classes="toolbar" Content="Apply Suggestion" Command="{Binding ApplySuggestionCommand}"
+                        IsEnabled="{Binding CanApplySuggestion}"
+                        ToolTip.Tip="Sets the Preset and Target type to the ones suggested by the last analysis (see the type suggestion under the result) and runs the analysis again. Enabled only when the suggestion differs from the current settings. Nothing is changed unless you click it."/>
+            </StackPanel>
+            <TextBlock Classes="hint" Text="{Binding SuggestionShort}" Margin="0,-8,0,0"
+                       IsVisible="{Binding SuggestionShort, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                       ToolTip.Tip="What the last analysis suggests for Preset and Target type, and its confidence. A starting point: check the type suggestion's reasons under the result."/>
+
+            <CheckBox Content="Align night-to-night zero points" IsChecked="{Binding AlignZeroPoints}"
+                      ToolTip.Tip="Fits the light-curve model together with one constant offset per night/file (the largest one is the reference) and removes the offsets before the final period search. Helps when nights were calibrated slightly differently (different comps, Aperture vs PSF). It also removes any REAL night-to-night change in mean brightness, so leave it off to analyze the data exactly as loaded. Check Blazhko always runs both with and without alignment, whichever you choose here."/>
+
+            <StackPanel Orientation="Horizontal" Spacing="16">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="Min period (d):" VerticalAlignment="Center"/>
+                    <NumericUpDown Value="{Binding MinPeriodDays}" Minimum="0.001" Maximum="2000" Increment="0.05" Width="160" FormatString="F3"
+                                   ToolTip.Tip="Shortest period searched, in days. The data must span at least two cycles of it."/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="Max period (d):" VerticalAlignment="Center"/>
+                    <NumericUpDown Value="{Binding MaxPeriodDays}" Minimum="0.002" Maximum="2000" Increment="0.1" Width="160" FormatString="F3"
+                                   ToolTip.Tip="Longest period searched, in days. It is capped at the time span of the loaded data, since a longer period can't be measured from it."/>
+                </StackPanel>
+                <Button Classes="primary" Content="Analyze Period" Command="{Binding AnalyzeCommand}"
+                        IsEnabled="{Binding !IsRunning}"
+                        ToolTip.Tip="Runs the three period searches on the loaded data, adopts a period, fits the light-curve model and compares it with VSX."/>
+                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelAnalyzeCommand}"
+                        IsVisible="{Binding IsRunning}"
+                        ToolTip.Tip="Stops the period analysis. The previous result, if any, stays on screen."/>
+                <TextBlock Text="{Binding ElapsedText}" FontFamily="Consolas" VerticalAlignment="Center" Foreground="#ebcb8b"
+                           IsVisible="{Binding IsRunning}"
+                           ToolTip.Tip="Time elapsed in this period analysis."/>
+                <Button Classes="toolbar" Content="Save Results" Command="{Binding SaveResultsCommand}"
+                        IsEnabled="{Binding HasResult}"
+                        ToolTip.Tip="Saves the text summary (including Blazhko, multi-frequency and VSX comparison results run so far) plus the periodogram and folded-curve plots into a new subfolder (target_PeriodAnalysis_date_time) of the folder you choose."/>
+            </StackPanel>
+
+            <!-- Data source -->
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="Data source:" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Loading light-curve data"
+                                 HelpText="Load Files: pick one or more AAVSO Extended Format .txt files or VariLab Report .xlsx files (one per night is typical).&#10;&#10;Load Folder: gathers every per-night AAVSO export found under a folder.&#10;&#10;Loads add up: press Load Files again to add more nights. Select a file in the list and Remove Selected to drop just that one; Clear Loaded starts over.&#10;&#10;The target name and filter are read from the files. The name is what VariLab looks up in VSX for the published comparison, so use the VSX spelling (e.g. V1508 Cen).&#10;&#10;Band: if the files contain more than one filter, analyze one band at a time; amplitudes and mean magnitudes differ between bands.&#10;&#10;Align night-to-night zero points: fits one constant offset per night together with the light-curve model and removes it before the final search. Use it when nights were calibrated slightly differently (different comps, Aperture vs PSF). Leave it off to analyze the data exactly as loaded."/>
+                <Button Classes="toolbar" Content="Load Files" Command="{Binding LoadFilesCommand}"
+                        ToolTip.Tip="Add AAVSO .txt or VariLab Report .xlsx files (multi-select). Adds to what is already loaded."/>
+                <Button Classes="toolbar" Content="Load Folder" Command="{Binding LoadFolderCommand}"
+                        ToolTip.Tip="Add every per-night AAVSO export found under a folder."/>
+                <Button Classes="toolbar" Content="Remove Selected" Command="{Binding RemoveSelectedFileCommand}"
+                        IsEnabled="{Binding SelectedLoadedFile, Converter={x:Static ObjectConverters.IsNotNull}}"
+                        ToolTip.Tip="Drop the file selected in the list below."/>
+                <Button Classes="toolbar" Content="Clear Loaded" Command="{Binding ClearLoadedCommand}"
+                        IsEnabled="{Binding HasLoaded}"
+                        ToolTip.Tip="Remove all loaded files and results."/>
+            </StackPanel>
+
+            <ListBox ItemsSource="{Binding LoadedFiles}" SelectedItem="{Binding SelectedLoadedFile}"
+                     MaxHeight="130" IsVisible="{Binding HasLoaded}" FontFamily="Consolas">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LoadedFileItem">
+                        <TextBlock Text="{Binding Name}" ToolTip.Tip="{Binding FullPath}"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="Load the light curve to analyze — RR-Lyrae-range periods need several nights. Loads are cumulative; target name and filter are taken from the files themselves."/>
+            <TextBlock TextWrapping="Wrap" FontFamily="Consolas" Foreground="#a3be8c"
+                       Text="{Binding LoadedSummary}"
+                       IsVisible="{Binding LoadedSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                       ToolTip.Tip="What was loaded: target, filter(s), number of points and nights, and the time span."/>
+
+            <!-- #70: one band at a time + per-night zero-point alignment -->
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding HasLoaded}">
+                <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding HasMultipleBands}">
+                    <TextBlock Text="Band:" VerticalAlignment="Center"/>
+                    <ComboBox ItemsSource="{Binding BandOptions}" SelectedItem="{Binding SelectedBand}" Width="220"
+                              ToolTip.Tip="Analyze one filter band at a time. Different bands have different amplitudes and mean magnitudes, so blending them adds scatter."/>
+                </StackPanel>
+            </StackPanel>
+
+            <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsRunning}" Height="4"/>
+            <TextBlock Classes="hint" Text="{Binding Status}" TextWrapping="Wrap"/>
+
+            <!-- Headline result -->
+            <Border IsVisible="{Binding HasResult}" Background="#3b4252" BorderBrush="#4c566a"
+                    BorderThickness="1" CornerRadius="4" Padding="12,10">
+                <StackPanel Spacing="4">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="Result" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <ctrl:HelpButton HelpTitle="Reading the result"
+                                         HelpText="Significance: the false-alarm probability (FAP) is the chance that noise alone would give a peak this strong. ✓ Significant means a real periodic signal; ⚠ NOT significant means don't trust the period.&#10;&#10;Adopted period: the period chosen, ± its uncertainty (scaled to the actual scatter of the data).&#10;&#10;Confidence: HIGH = all three methods agree; MED = two agree, or a 2× alias was resolved; LOW = they disagree, so look at the folds before using it. The line under it says why.&#10;&#10;Methods: the best period from each search. AoV (multi-harmonic Analysis of Variance) is the primary method; PDM (Phase Dispersion Minimization) and multi-term Lomb-Scargle are independent checks.&#10;&#10;Amplitude: peak-to-peak of the fitted light-curve model, in magnitudes. Mean: the model's mean magnitude. Epoch (max light): JD of a maximum, used for an ephemeris.&#10;&#10;R21, R31, φ21, φ31: Fourier parameters describing the light-curve shape (amplitude ratios and phase differences of the 2nd and 3rd harmonics to the 1st). They are used to classify RR Lyrae and Cepheids and to compare with published values.&#10;&#10;Zero-point alignment: how large the per-night offsets were (only with Align on).&#10;&#10;Aliases: warns when the period could be confused with a sampling cycle (1 sidereal day, 1 lunar month). A value near 1 means every observation fell at the same phase of that cycle."/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding SignificanceText}" TextWrapping="Wrap" FontWeight="SemiBold"
+                               Foreground="{Binding SignificanceText, Converter={StaticResource StatusBrushConverter}}"
+                               IsVisible="{Binding SignificanceText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                               ToolTip.Tip="False-alarm probability: the chance that noise alone would produce a peak this strong. Small = real signal."/>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock Text="Adopted period:" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock Text="{Binding AdoptedPeriodText}" FontFamily="Consolas" VerticalAlignment="Center"
+                                   ToolTip.Tip="The period chosen by consensus of the three methods, ± its uncertainty (scaled to the scatter of the data)."/>
+                        <Border Background="#434c5e" CornerRadius="3" Padding="6,1"
+                                ToolTip.Tip="HIGH: all three methods agree. MED: two agree, or a 2× alias was resolved. LOW: they disagree; check the folded curves before using the period.">
+                            <TextBlock Text="{Binding Confidence}" FontWeight="SemiBold"/>
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Classes="hint" Text="{Binding ConsensusNote}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding MethodsText}" FontFamily="Consolas"
+                               ToolTip.Tip="Best period from each method. AoV is the primary; PDM and Lomb-Scargle are independent checks."/>
+                    <TextBlock Text="{Binding ShapeText}" FontFamily="Consolas" TextWrapping="Wrap"
+                               ToolTip.Tip="From the fitted Fourier model: peak-to-peak amplitude, mean magnitude, JD of maximum light, and the shape parameters R21, R31 (amplitude ratios) and φ21, φ31 (phase differences) used to classify RR Lyrae and Cepheids."/>
+                    <TextBlock Classes="hint" Text="{Binding AlignmentText}" TextWrapping="Wrap"
+                               IsVisible="{Binding AlignmentText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                               ToolTip.Tip="The per-night offsets that were removed, and how much the scatter about the model improved."/>
+                    <TextBlock Text="{Binding AliasText}" TextWrapping="Wrap"
+                               Foreground="{Binding AliasText, Converter={StaticResource StatusBrushConverter}}"
+                               IsVisible="{Binding AliasText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                               ToolTip.Tip="Whether the period could be a sampling alias. A sampling-window value near 1 means all observations fell at the same phase of that cycle (sidereal day or lunar month), which can create false periods."/>
+                </StackPanel>
+            </Border>
+
+            <!-- Comparison with published values -->
+            <Border IsVisible="{Binding HasPublished}" Background="#3b4252" BorderBrush="#4c566a"
+                    BorderThickness="1" CornerRadius="4" Padding="12,10">
+                <StackPanel Spacing="6">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="Published values (AAVSO VSX)" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <ctrl:HelpButton HelpTitle="Comparison with published values"
+                                         HelpText="After each analysis, VariLab looks the target up by name in the AAVSO Variable Star Index (VSX), which incorporates the General Catalog of Variable Stars (GCVS) and the large survey catalogs, and compares:&#10;&#10;Period: our period minus VSX's, in days, in parts per million, and in units of our own uncertainty (σ). ✓ within 3σ means they agree. A ratio of 2 or ½ is flagged: one of the two is a 2× alias, which is common for eclipsing binaries.&#10;&#10;Amplitude and brightness: only meaningful in the same filter band; VSX states which band its range is in. A brighter minimum together with a smaller amplitude than VSX often means light from a nearby star is mixed in (blending), especially in crowded fields.&#10;&#10;Maximum light (O−C): VSX's ephemeris (epoch + whole cycles × period) predicts when maximum should occur; O−C is our observed maximum minus that prediction. Small values (a few hundredths of a cycle) are normal; a steady drift over the years means the period has changed or VSX's period is slightly off. For eclipsing binaries VSX's epoch is a minimum, so expect about ±0.5.&#10;&#10;Type: VariLab's suggestion next to the VSX type.&#10;&#10;VSX is a compilation: its period can come from any survey, so a small difference does not automatically mean ours is wrong. Open in VSX shows the star's page and the period's source."/>
+                        <Button Classes="toolbar" Content="Open in VSX" Command="{Binding OpenPublishedCommand}"
+                                IsVisible="{Binding PublishedUrl, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                ToolTip.Tip="Open this star's VSX page in your browser (period source, references, other names)."/>
+                    </StackPanel>
+                    <SelectableTextBlock Text="{Binding PublishedText}" FontFamily="Consolas" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <!-- #69: type suggestion -->
+            <Border IsVisible="{Binding HasClassification}" Background="#3b4252" BorderBrush="#4c566a"
+                    BorderThickness="1" CornerRadius="4" Padding="12,10">
+                <StackPanel Spacing="6">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Text="{Binding ClassificationText}" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                        <ctrl:HelpButton HelpTitle="Suggested type"
+                                         HelpText="A rule-based guess at the kind of variable, from the period, amplitude and light-curve shape: how quickly it rises (rise fraction), the harmonic ratio R21, and eclipse-like flat maxima or unequal minima.&#10;&#10;It names a Preset and Target type to analyze with. Apply Suggestion (next to Target type at the top) sets them and re-runs the analysis; nothing changes unless you click it. It may also point to a further check, such as the Blazhko check for RR Lyrae.&#10;&#10;It is a starting point, not a classification to report without checking. Compare it with the VSX type above."/>
+                    </StackPanel>
+                    <TextBlock Classes="hint" Text="{Binding ClassificationReasons}" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <!-- #68: irregular / aperiodic -->
+            <StackPanel Spacing="8" IsVisible="{Binding HasAperiodic}">
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                    <TextBlock Classes="h2" Text="Irregular / aperiodic analysis" VerticalAlignment="Center"/>
+                    <ctrl:HelpButton HelpTitle="Irregular / aperiodic analysis"
+                                     HelpText="For stars with no significant period (chosen as a Target type, or run automatically when no period is significant).&#10;&#10;Variability test: a χ² test of whether the scatter is larger than the error bars allow, and the intrinsic scatter left after removing the measurement noise.&#10;&#10;Structure function: how much the brightness typically changes over a given time lag, with the noise subtracted. Where it levels off gives the characteristic timescale.&#10;&#10;Autocorrelation (Edelson &amp; Krolik discrete method, for unevenly spaced data): how similar the light curve is to itself after a lag.&#10;&#10;von Neumann ratio: small values mean smooth, correlated changes rather than random noise.&#10;&#10;Events: runs of points well above (outburst) or below (fade) the typical level, listed in the table and marked red on the light curve."/>
+                </StackPanel>
+                <TextBlock Text="{Binding AperiodicVerdict}" TextWrapping="Wrap" FontWeight="SemiBold"/>
+                <TextBlock Text="{Binding AperiodicStats}" FontFamily="Consolas" TextWrapping="Wrap"/>
+                <ctrl:ScatterPlotControl Height="240" Points="{Binding AperiodicLightCurve}"
+                                         OverlayPoints="{Binding AperiodicEventPoints}" OverlayColor="#bf616a"
+                                         Title="Light curve (red = flagged outburst / fade points)" XLabel="JD" YLabel="Mag" InvertY="True"/>
+                <dg:DataGrid ItemsSource="{Binding EventRows}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="180"
+                             IsVisible="{Binding HasEvents}">
+                    <dg:DataGrid.Columns>
+                        <dg:DataGridTextColumn Header="Event"      Binding="{Binding Kind, Mode=OneWay}"/>
+                        <dg:DataGridTextColumn Header="Start JD"   Binding="{Binding Start, Mode=OneWay}"/>
+                        <dg:DataGridTextColumn Header="End JD"     Binding="{Binding End, Mode=OneWay}"/>
+                        <dg:DataGridTextColumn Header="Peak Δmag"  Binding="{Binding Peak, Mode=OneWay}"/>
+                        <dg:DataGridTextColumn Header="Points"     Binding="{Binding Points, Mode=OneWay}"/>
+                    </dg:DataGrid.Columns>
+                </dg:DataGrid>
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                    <ctrl:ScatterPlotControl Grid.Column="0" Height="200" Points="{Binding StructureFunctionPoints}" DrawLine="True"
+                                             Title="Structure function (noise-corrected)" XLabel="log10 lag (days)" YLabel="SF (mag²)"/>
+                    <ctrl:ScatterPlotControl Grid.Column="1" Height="200" Points="{Binding AcfPoints}" DrawLine="True" PointColor="#a3be8c"
+                                             Title="Autocorrelation (discrete, Edelson &amp; Krolik)" XLabel="Lag (days)" YLabel="ACF"/>
+                </Grid>
+            </StackPanel>
+
+            <!-- Periodograms -->
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0" IsVisible="{Binding HasResult}">
+                <TextBlock Classes="h2" Text="Periodograms" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Periodograms"
+                                 HelpText="Each periodogram scores every trial period between Min and Max. The dashed line marks the period each method picked.&#10;&#10;AoV (multi-harmonic Analysis of Variance): higher = better. Fits a multi-harmonic curve at each trial period; sharp, tall peaks are best. This is the primary method.&#10;&#10;PDM (Phase Dispersion Minimization): LOWER = better. Folds the data at each trial period and measures how spread out it is; a deep, narrow dip marks the period.&#10;&#10;Multi-term Lomb-Scargle: higher = better. A least-squares fit of a few harmonics at each trial period.&#10;&#10;Smaller side peaks at the same spacing either side of the main one are usually aliases caused by gaps in the data (daily or monthly). A second strong peak at half or twice the period is the classic 2× ambiguity the Target type resolves.&#10;&#10;Hover over a curve to read period and value."/>
+            </StackPanel>
+            <ctrl:ScatterPlotControl Height="150" IsVisible="{Binding HasResult}"
+                                     Points="{Binding AovPeriodogram}" DrawLine="True"
+                                     MarkerX="{Binding AovMarker}"
+                                     Title="multi-harmonic AoV (θ, higher = better)"
+                                     XLabel="Period (days)" YLabel="θ AoV"
+                                     ToolTip.Tip="Analysis of Variance: higher = better. The dashed line is the period AoV picked."/>
+            <ctrl:ScatterPlotControl Height="150" IsVisible="{Binding HasResult}"
+                                     Points="{Binding PdmPeriodogram}" DrawLine="True" PointColor="#a3be8c"
+                                     MarkerX="{Binding PdmMarker}"
+                                     Title="PDM (θ, lower = better)"
+                                     XLabel="Period (days)" YLabel="θ PDM"
+                                     ToolTip.Tip="Phase Dispersion Minimization: LOWER = better. The dashed line is the period PDM picked."/>
+            <ctrl:ScatterPlotControl Height="150" IsVisible="{Binding HasResult}"
+                                     Points="{Binding LsPeriodogram}" DrawLine="True" PointColor="#b48ead"
+                                     MarkerX="{Binding LsMarker}"
+                                     Title="multi-term Lomb-Scargle (power, higher = better)"
+                                     XLabel="Period (days)" YLabel="LS power"
+                                     ToolTip.Tip="Multi-term Lomb-Scargle: higher = better. The dashed line is the period it picked."/>
+
+            <!-- Folded + alias -->
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0" IsVisible="{Binding HasResult}">
+                <TextBlock Classes="h2" Text="Phase-folded light curve" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Phase-folded light curve"
+                                 HelpText="Left: every point plotted against its phase in the adopted period (0 to 1, repeating), with the fitted Fourier model in red. A real period gives one clean, thin curve; a wrong one gives a scattered band.&#10;&#10;Right (alias check): the same data folded at TWICE the period. For a pulsator the two halves should look identical; if they differ (e.g. unequal minima), the true period is the longer one, as for most eclipsing binaries.&#10;&#10;Clumps of points that sit off the curve usually come from one night (clouds, a poor fit, a calibration offset). Hover over a point to see its value; consider removing or re-reducing that night."/>
+            </StackPanel>
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding HasResult}">
+                <ctrl:ScatterPlotControl Grid.Column="0" Height="260"
+                                         Points="{Binding FoldedPoints}" PointErrors="{Binding FoldedErrors}"
+                                         OverlayPoints="{Binding ModelOverlay}"
+                                         Title="{Binding FoldedTitle}"
+                                         XLabel="Phase" YLabel="Mag" InvertY="True"
+                                         ToolTip.Tip="The data folded at the adopted period; red = fitted Fourier model."/>
+                <ctrl:ScatterPlotControl Grid.Column="1" Height="260"
+                                         Points="{Binding AliasFoldedPoints}"
+                                         Title="{Binding AliasTitle}"
+                                         XLabel="Phase" YLabel="Mag" InvertY="True"
+                                         ToolTip.Tip="Folded at twice the period: both halves should match for a pulsator; unequal halves mean the longer period is the true one."/>
+            </Grid>
+
+            <!-- #67: multi-frequency (prewhitening) -->
+            <StackPanel Spacing="8" IsVisible="{Binding HasLoaded}">
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                    <TextBlock Classes="h2" Text="Multi-frequency analysis (prewhitening)" VerticalAlignment="Center"/>
+                    <ctrl:HelpButton HelpTitle="Multi-frequency analysis"
+                                     HelpText="For stars that pulsate with more than one frequency at once: δ Scuti and γ Doradus stars, and double-mode (RRd) RR Lyrae.&#10;&#10;How it works (iterative prewhitening): find the strongest frequency, fit it together with all frequencies found so far, subtract them, and repeat on what is left. It stops when the next peak is not significant: false-alarm probability above 1% or amplitude S/N below the Min S/N you set (4 is the standard, Breger et al. 1993).&#10;&#10;The table lists each frequency (cycles/day) with its period, amplitude, phase and S/N. Harmonics (2f1, 3f1…) and combinations (f1+f2…) are labeled, since they are not independent pulsation modes.&#10;&#10;For an RRd star, a ratio of the two main periods near 0.745 is the fundamental + first-overtone signature.&#10;&#10;The plots show the amplitude spectrum before (dashed = f1) and after removing all significant frequencies. The search covers the Min/Max period range set above."/>
+                </StackPanel>
+                <TextBlock Classes="hint" TextWrapping="Wrap"
+                           Text="For stars with more than one simultaneous frequency (δ Scuti, γ Doradus, double-mode pulsators): finds the strongest frequency, fits it together with all earlier ones, removes them, and repeats until the next peak is not significant (false-alarm probability ≤ 1% AND amplitude S/N ≥ the minimum below). Searches the Min/Max period range set above. Harmonics and combinations (2f1, f1+f2, …) are labeled."/>
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Text="Max frequencies:" VerticalAlignment="Center"/>
+                    <NumericUpDown Value="{Binding MaxFrequencies}" Minimum="1" Maximum="40" Increment="1" FormatString="0" Width="120"
+                                   ToolTip.Tip="Stop after this many frequencies even if more are significant. Counts f1 and further frequencies; f1's harmonics and slow changes are not counted."/>
+                    <TextBlock Text="Min S/N:" VerticalAlignment="Center"/>
+                    <NumericUpDown Value="{Binding MinSnr}" Minimum="3" Maximum="10" Increment="0.5" FormatString="0.0" Width="120"
+                                   ToolTip.Tip="Amplitude signal-to-noise required for a new frequency. 4 is the standard criterion (Breger et al. 1993)."/>
+                    <Button Classes="toolbar" Content="Re-run" Command="{Binding FindFrequenciesCommand}" IsEnabled="{Binding CanRunExtras}"
+                            ToolTip.Tip="The frequency search runs automatically after every Analyze Period that finds a significant period. Re-run it here after changing Max frequencies or Min S/N."/>
+                    <ProgressBar IsIndeterminate="True" Width="120" Height="4" IsVisible="{Binding IsMultiRunning}"/>
+                </StackPanel>
+                <TextBlock Classes="hint" Text="{Binding MultiStatus}" TextWrapping="Wrap"
+                           IsVisible="{Binding MultiStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+                <StackPanel Spacing="8" IsVisible="{Binding HasMulti}">
+                    <dg:DataGrid ItemsSource="{Binding FrequencyRows}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="300">
+                        <dg:DataGrid.Columns>
+                            <dg:DataGridTextColumn Header="#"                  Binding="{Binding Index, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="Frequency (c/d)"    Binding="{Binding Freq, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="Period (d)"         Binding="{Binding Period, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="Amplitude (mag)"    Binding="{Binding Amplitude, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="Phase"              Binding="{Binding Phase, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="S/N"                Binding="{Binding Snr, Mode=OneWay}"/>
+                            <dg:DataGridTextColumn Header="Identification"     Binding="{Binding Label, Mode=OneWay}"/>
+                        </dg:DataGrid.Columns>
+                    </dg:DataGrid>
+                    <ctrl:ScatterPlotControl Height="190" Points="{Binding MultiOriginalSpectrum}" DrawLine="True"
+                                             MarkerX="{Binding MultiMarker}"
+                                             Title="Amplitude spectrum of the data (dashed = f1)" XLabel="Frequency (cycles/day)" YLabel="Amplitude (mag)"/>
+                    <ctrl:ScatterPlotControl Height="190" Points="{Binding MultiResidualSpectrum}" DrawLine="True" PointColor="#d08770"
+                                             Title="Residual spectrum after removing all significant frequencies" XLabel="Frequency (cycles/day)" YLabel="Amplitude (mag)"/>
+                </StackPanel>
+            </StackPanel>
+
+            <!-- #66: Blazhko -->
+            <StackPanel Spacing="8" IsVisible="{Binding HasResult}">
+                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                    <TextBlock Classes="h2" Text="Blazhko check (RR Lyrae)" VerticalAlignment="Center"/>
+                    <ctrl:HelpButton HelpTitle="Blazhko check"
+                                     HelpText="A Blazhko RR Lyrae star's pulsation slowly changes in size and timing over days to months. In the frequency spectrum this shows as small, equally spaced side peaks at k·f0 ± f_B around the pulsation frequency f0 and its harmonics, where f_B = 1 / Blazhko period.&#10;&#10;Published method: the pulsation and its harmonics are fitted and removed (prewhitening); what is left is searched for side peaks; a side peak counts only at amplitude signal-to-noise ≥ 4 (Breger et al. 1993); the Blazhko period, side-peak amplitudes, their asymmetry Q and the changes of amplitude and phase over the Blazhko cycle are reported (Szeidl &amp; Jurcsik 2009; Benkő et al. 2010; Alcock et al. 2003; Moskalik &amp; Poretti 2003).&#10;&#10;VariLab safeguards (not part of a published recipe): slow drifts and night-to-night offsets are removed first; side peaks of the first three harmonics are added together, with a general F-test (false-alarm ≤ 1%); and a result counts as robust only when the same Blazhko period appears both with and without per-night alignment.&#10;&#10;Reading it: a full triplet (both side peaks strong) is the clearest sign. A single side peak (doublet) can instead be a separate, non-radial frequency. A Blazhko period near 4 days, or one that changes when one night is left out, is not reliable. The data must span longer than the Blazhko period, preferably several cycles.&#10;&#10;The plots show the residual spectrum around f0 (dashed = ±f_B) and, for a detection, how the pulsation amplitude, phase and shape (R21, φ31) vary over the Blazhko cycle, plus the light curve in each Blazhko phase overlaid. The details list the side peaks at f0, 2f0 and 3f0 (full triplet or not) and an approximate Blazhko ephemeris (time of largest amplitude).&#10;&#10;Times of maximum light (O−C): each cycle whose maximum the data cover is timed with a parabola fit and compared with the Period Analysis ephemeris. Plotted against Blazhko phase when modulation was found, this is an independent check: a wave in O−C and in the brightness at maximum. The single-period result above is not changed. Full method and references: User Guide."/>
+                </StackPanel>
+                <TextBlock Classes="hint" TextWrapping="Wrap"
+                           Text="Removes the main pulsation and its harmonics, then looks for equally spaced side peaks at f0 ± f_B: the signature of Blazhko amplitude/phase modulation. Needs a baseline longer than the Blazhko period (preferably several cycles of it). The single-period result above is not changed."/>
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button Classes="toolbar" Content="Run Blazhko Check" Command="{Binding CheckBlazhkoCommand}" IsEnabled="{Binding CanRunExtras}"
+                            ToolTip.Tip="The Blazhko check runs automatically after Analyze Period when the type suggestion is an RR Lyrae star (RRab or RRc). Use this to run it anyway for another star, or again."/>
+                    <ProgressBar IsIndeterminate="True" Width="120" Height="4" IsVisible="{Binding IsBlazhkoRunning}"/>
+                </StackPanel>
+                <StackPanel Spacing="6" IsVisible="{Binding HasBlazhko}">
+                    <TextBlock Text="{Binding BlazhkoVerdict}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding BlazhkoDetails}" FontFamily="Consolas" TextWrapping="Wrap"
+                               ToolTip.Tip="A₊ / A₋: amplitudes of the side peaks above and below f0, with their S/N (4 or more counts). Q: their asymmetry, from −1 to +1. FAP: false-alarm probability of the side-peak fit."/>
+                    <ctrl:ScatterPlotControl Height="200" Points="{Binding BlazhkoResidualSpectrum}" DrawLine="True" PointColor="#b48ead"
+                                             MarkerX="{Binding BlazhkoMarker}" MarkerX2="{Binding BlazhkoMarkerMinus}"
+                                             Title="Residual spectrum around f0 after removing the pulsation (dashed = ±f_B)"
+                                             XLabel="f − f0 (cycles/day)" YLabel="Amplitude (mag)"
+                                             ToolTip.Tip="What is left near the pulsation frequency after removing it. Blazhko side peaks sit symmetrically either side of zero; the dashed lines mark the detected −f_B and +f_B."/>
+                    <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding HasBlazhkoBins}">
+                        <ctrl:ScatterPlotControl Grid.Column="0" Height="190" Points="{Binding BlazhkoAmplitudePoints}" DrawLine="True"
+                                                 Title="Pulsation amplitude vs Blazhko phase" XLabel="Blazhko phase" YLabel="Amplitude (mag)"
+                                                 ToolTip.Tip="How the pulsation amplitude changes over one Blazhko cycle."/>
+                        <ctrl:ScatterPlotControl Grid.Column="1" Height="190" Points="{Binding BlazhkoPhasePoints}" DrawLine="True" PointColor="#a3be8c"
+                                                 Title="Pulsation phase shift vs Blazhko phase" XLabel="Blazhko phase" YLabel="Phase shift (cycles)"
+                                                 ToolTip.Tip="How the timing of maximum light shifts over one Blazhko cycle."/>
+                    </Grid>
+                    <ctrl:MultiSeriesPlotControl Height="300" Series="{Binding BlazhkoWaveform}" InvertY="True"
+                                                 IsVisible="{Binding HasBlazhkoBins}"
+                                                 Title="Light curve in each Blazhko phase (pulsation phase 0 = mean maximum light)"
+                                                 XLabel="Pulsation phase" YLabel="Magnitude"
+                                                 ToolTip.Tip="The pulsation fitted separately in each Blazhko-phase group and overlaid. In a Blazhko star, maximum light gets brighter and fainter and the rise steeper and shallower through the cycle; if the curves all lie on top of each other, the modulation is doubtful."/>
+                    <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding HasBlazhkoBins}">
+                        <ctrl:ScatterPlotControl Grid.Column="0" Height="180" Points="{Binding BlazhkoR21Points}" DrawLine="True" PointColor="#ebcb8b"
+                                                 Title="Shape: R21 vs Blazhko phase" XLabel="Blazhko phase" YLabel="R21"
+                                                 ToolTip.Tip="Amplitude ratio of the 2nd to the 1st harmonic in each Blazhko phase: how the light-curve shape (not just its size) changes."/>
+                        <ctrl:ScatterPlotControl Grid.Column="1" Height="180" Points="{Binding BlazhkoPhi31Points}" DrawLine="True" PointColor="#d08770"
+                                                 Title="Shape: φ31 vs Blazhko phase" XLabel="Blazhko phase" YLabel="φ31 (rad)"
+                                                 ToolTip.Tip="Phase difference φ3 − 3φ1 in each Blazhko phase: a second measure of how the light-curve shape changes."/>
+                    </Grid>
+                    <StackPanel Spacing="6" IsVisible="{Binding HasMaxima}">
+                        <TextBlock Text="Times of maximum light (O−C)" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                        <TextBlock Classes="hint" Text="{Binding MaximaText}" TextWrapping="Wrap"/>
+                        <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding MaximaOcPoints, Converter={x:Static ObjectConverters.IsNotNull}}">
+                            <ctrl:ScatterPlotControl Grid.Column="0" Height="200" Points="{Binding MaximaOcPoints}" YErrors="{Binding MaximaOcErrors}" PointColor="#88c0d0"
+                                                     Title="O−C of maximum light" XLabel="{Binding MaximaXLabel}" YLabel="O−C (d)"
+                                                     ToolTip.Tip="Observed minus predicted time of each timed maximum (Period Analysis ephemeris). Blazhko phase modulation shows as a wave against Blazhko phase; a slow period change as a curve against time."/>
+                            <ctrl:ScatterPlotControl Grid.Column="1" Height="200" Points="{Binding MaximaMagPoints}" PointColor="#a3be8c" InvertY="True"
+                                                     Title="Magnitude at maximum light" XLabel="{Binding MaximaXLabel}" YLabel="Magnitude"
+                                                     ToolTip.Tip="Brightness at each timed maximum. Blazhko amplitude modulation shows as a wave against Blazhko phase."/>
+                        </Grid>
+                    </StackPanel>
+                </StackPanel>
+            </StackPanel>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

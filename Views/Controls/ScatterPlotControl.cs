@@ -1,4 +1,4 @@
-using Avalonia;
+﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -60,10 +60,28 @@ public class ScatterPlotControl : Control, ICustomHitTest
     /// <summary>Optional vertical marker line (e.g. best period on a periodogram).</summary>
     public static readonly StyledProperty<double?> MarkerXProperty =
         AvaloniaProperty.Register<ScatterPlotControl, double?>(nameof(MarkerX));
+    /// <summary>Optional second vertical marker (e.g. −f_B beside +f_B on the Blazhko spectrum).</summary>
+    public static readonly StyledProperty<double?> MarkerX2Property =
+        AvaloniaProperty.Register<ScatterPlotControl, double?>(nameof(MarkerX2));
+    public double? MarkerX2 { get => GetValue(MarkerX2Property); set => SetValue(MarkerX2Property, value); }
 
     /// <summary>Point/error-bar color as a hex string, e.g. "#88c0d0" or "tomato".</summary>
     public static readonly StyledProperty<string> PointColorProperty =
         AvaloniaProperty.Register<ScatterPlotControl, string>(nameof(PointColor), "#88c0d0");
+
+    /// <summary>Issue #65 — optional second series drawn as a connected line *over* the scatter
+    /// (e.g. the Fourier model overlaid on a phase-folded light curve). Null = no overlay, so
+    /// existing single-series plots are unaffected. Shares the same axis mapping as Points, and
+    /// is included in the auto-ranged extent so it never clips.</summary>
+    public static readonly StyledProperty<IReadOnlyList<PlotPoint>?> OverlayPointsProperty =
+        AvaloniaProperty.Register<ScatterPlotControl, IReadOnlyList<PlotPoint>?>(nameof(OverlayPoints));
+
+    /// <summary>Overlay line color (hex / named), default a warm crimson to read against the Nord blue.</summary>
+    public static readonly StyledProperty<string> OverlayColorProperty =
+        AvaloniaProperty.Register<ScatterPlotControl, string>(nameof(OverlayColor), "#bf616a");
+
+    public IReadOnlyList<PlotPoint>? OverlayPoints { get => GetValue(OverlayPointsProperty); set => SetValue(OverlayPointsProperty, value); }
+    public string OverlayColor                     { get => GetValue(OverlayColorProperty); set => SetValue(OverlayColorProperty, value); }
 
     public IReadOnlyList<PlotPoint>?  Points   { get => GetValue(PointsProperty);   set => SetValue(PointsProperty, value); }
     public IReadOnlyList<double>?     YErrors  { get => GetValue(YErrorsProperty);  set => SetValue(YErrorsProperty, value); }
@@ -78,7 +96,16 @@ public class ScatterPlotControl : Control, ICustomHitTest
     static ScatterPlotControl()
     {
         AffectsRender<ScatterPlotControl>(PointsProperty, YErrorsProperty, TitleProperty, XLabelProperty, YLabelProperty,
-                                           InvertYProperty, DrawLineProperty, MarkerXProperty, PointColorProperty);
+                                           InvertYProperty, DrawLineProperty, MarkerXProperty, MarkerX2Property, PointColorProperty,
+                                           PointErrorsProperty, PointLabelsProperty,   // issue #27 — tooltip metadata
+                                           OverlayPointsProperty, OverlayColorProperty);  // issue #65 — model overlay
+    }
+
+    public ScatterPlotControl()
+    {
+        // Confine both rendering and hit-testing to this control's own rectangle so stacked
+        // instances can't intercept each other's pointer events (issue #27).
+        ClipToBounds = true;
     }
 
     // Nord palette — matches TransitLab's App.axaml brushes (BrushBg, BrushSep, BrushAccent, BrushHint, BrushErr).
@@ -108,7 +135,14 @@ public class ScatterPlotControl : Control, ICustomHitTest
     private double _mL, _mT, _plotW, _plotH, _xMin, _xMax, _yMin, _yMax;
     private bool _renderReady;
 
-    public bool HitTest(Point point) => true;   // whole control area is hover-sensitive
+    // Issue #27 — the point (in this control's local coords) is hover-sensitive only if it's
+    // actually inside THIS control's bounds. Returning an unconditional `true` was wrong: with two
+    // of these stacked (Light Curve + Phase-Folded), the later/higher-Z one claimed points across
+    // the whole area — including over its sibling — starving the first control of pointer events
+    // (the Light Curve's tooltip never fired). A proper bounds check makes each control own only
+    // its own rectangle.
+    public bool HitTest(Point point) =>
+        point.X >= 0 && point.Y >= 0 && point.X < Bounds.Width && point.Y < Bounds.Height;
 
     public override void Render(DrawingContext ctx)
     {
@@ -138,13 +172,33 @@ public class ScatterPlotControl : Control, ICustomHitTest
                 yMax = Math.Max(yMax, pts[i].Y + yErr[i]);
             }
         }
+        var overlay = OverlayPoints;
+        if (overlay is { Count: > 0 })   // issue #65 — keep the model overlay inside the extent
+        {
+            xMin = Math.Min(xMin, overlay.Min(p => p.X)); xMax = Math.Max(xMax, overlay.Max(p => p.X));
+            yMin = Math.Min(yMin, overlay.Min(p => p.Y)); yMax = Math.Max(yMax, overlay.Max(p => p.Y));
+        }
         if (xMax - xMin < 1e-12) { xMin -= 0.5; xMax += 0.5; }
         if (yMax - yMin < 1e-12) { yMin -= 0.5; yMax += 0.5; }
         double yPad = (yMax - yMin) * 0.08;
         yMin -= yPad; yMax += yPad;
 
         bool hasTitle = !string.IsNullOrEmpty(Title);
-        const double mL = 64, mR = 16, mB = 40;
+        // Y tick labels are formatted first so the left margin can fit the widest one plus the
+        // rotated axis title: a fixed 64 px let long labels (e.g. a periodogram's "21906.911")
+        // run into the title. Decimals follow the range (3 for magnitudes, none for thousands).
+        int yDec = Math.Clamp(3 - (int)Math.Floor(Math.Log10(Math.Max(1e-9, yMax - yMin))), 0, 4);
+        var yTicks = new FormattedText[5];
+        double maxTickW = 0;
+        for (int i = 0; i <= 4; i++)
+        {
+            double yVal = InvertY ? yMin + (yMax - yMin) * i / 4.0 : yMax - (yMax - yMin) * i / 4.0;
+            yTicks[i] = MakeText(yVal.ToString("F" + yDec), 10, _labelBrush);
+            maxTickW = Math.Max(maxTickW, yTicks[i].Width);
+        }
+        double yTitleW = string.IsNullOrEmpty(YLabel) ? 0 : MakeText(YLabel, 12, _labelBrush).Height + 4;
+        double mL = Math.Max(64, 4 + yTitleW + maxTickW + 8);
+        const double mR = 16, mB = 40;
         double mT = hasTitle ? 34 : 14;
         double plotW = w - mL - mR;
         double plotH = h - mT - mB;
@@ -171,8 +225,7 @@ public class ScatterPlotControl : Control, ICustomHitTest
         {
             double gy = mT + plotH * i / 4.0;
             ctx.DrawLine(_gridPen, new Point(mL, gy), new Point(mL + plotW, gy));
-            double yVal = InvertY ? yMin + (yMax - yMin) * i / 4.0 : yMax - (yMax - yMin) * i / 4.0;
-            var ft = MakeText(yVal.ToString("F3"), 10, _labelBrush);
+            var ft = yTicks[i];
             ctx.DrawText(ft, new Point(mL - ft.Width - 6, gy - ft.Height / 2));
         }
 
@@ -196,16 +249,17 @@ public class ScatterPlotControl : Control, ICustomHitTest
         {
             var yLbl = MakeText(YLabel, 12, _labelBrush);
             using (ctx.PushTransform(Matrix.CreateRotation(-Math.PI / 2) *
-                                     Matrix.CreateTranslation(12, mT + plotH / 2 + yLbl.Width / 2)))
+                                     Matrix.CreateTranslation(4, mT + plotH / 2 + yLbl.Width / 2)))
                 ctx.DrawText(yLbl, new Point(0, 0));
         }
 
         // ── Marker (e.g. best period) ──────────────────────────────────────
-        if (MarkerX is { } mx && mx >= xMin && mx <= xMax)
-        {
-            double gx = XToPx(mx);
-            ctx.DrawLine(_markerPen, new Point(gx, mT), new Point(gx, mT + plotH));
-        }
+        foreach (var mk in new[] { MarkerX, MarkerX2 })
+            if (mk is { } mx && mx >= xMin && mx <= xMax)
+            {
+                double gx = XToPx(mx);
+                ctx.DrawLine(_markerPen, new Point(gx, mT), new Point(gx, mT + plotH));
+            }
 
         // ── Series ─────────────────────────────────────────────────────────
         if (DrawLine)
@@ -242,6 +296,25 @@ public class ScatterPlotControl : Control, ICustomHitTest
             }
         }
 
+        // ── Model overlay line (issue #65) — drawn over the scatter ─────────
+        if (overlay is { Count: > 1 })
+        {
+            IBrush ovBrush = TryParseColor(OverlayColor, out var oc) ? new SolidColorBrush(oc) : _markerBrush;
+            var ovPen = new Pen(ovBrush, 2.0);
+            var geom = new StreamGeometry();
+            using (var sgc = geom.Open())
+            {
+                bool first = true;
+                foreach (var p in overlay.OrderBy(p => p.X))
+                {
+                    var pt = new Point(XToPx(p.X), YToPx(p.Y));
+                    if (first) { sgc.BeginFigure(pt, false); first = false; }
+                    else sgc.LineTo(pt);
+                }
+            }
+            ctx.DrawGeometry(null, ovPen, geom);
+        }
+
         // ── Hover highlight + tooltip (issue #27) ──────────────────────────
         if (_hoverIndex >= 0 && _hoverIndex < pts.Count)
             DrawTooltip(ctx, pts, _hoverIndex, w, h);
@@ -263,9 +336,10 @@ public class ScatterPlotControl : Control, ICustomHitTest
         var lines = new List<string>
         {
             $"{(string.IsNullOrEmpty(XLabel) ? "X" : XLabel)}: {p.X.ToString(isPhase ? "F4" : "F5")}",
+            // The Y axis's own label (a periodogram's "θ AoV", "LS power"…), not always "Mag".
             errs is not null && i < errs.Count
-                ? $"Mag: {p.Y:F4} ± {errs[i]:F4}"
-                : $"Mag: {p.Y:F4}",
+                ? $"{(string.IsNullOrEmpty(YLabel) ? "Mag" : YLabel)}: {p.Y:F4} ± {errs[i]:F4}"
+                : $"{(string.IsNullOrEmpty(YLabel) ? "Mag" : YLabel)}: {p.Y:F4}",
         };
         if (lbls is not null && i < lbls.Count && !string.IsNullOrEmpty(lbls[i]))
             lines.Add(lbls[i]);
@@ -303,13 +377,30 @@ public class ScatterPlotControl : Control, ICustomHitTest
 
         var m = e.GetPosition(this);
         int best = -1;
-        double bestD2 = 12 * 12;   // hit radius (px)
+        double bestD2 = 18 * 18;   // hit radius (px) — generous enough to catch a sparse light curve
         for (int i = 0; i < pts.Count; i++)
         {
             double dx = MapX(pts[i].X) - m.X;
             double dy = MapY(pts[i].Y) - m.Y;
             double d2 = dx * dx + dy * dy;
             if (d2 < bestD2) { bestD2 = d2; best = i; }
+        }
+
+        // Fallback so the tooltip reliably works on BOTH plots (issue #27): if the cursor is
+        // anywhere inside the plot rectangle but not within the radius of a point — common on a
+        // spread-out light curve, where points don't fill the panel the way an overlapping
+        // phase-folded curve does — snap to the nearest point by X. Hovering over the curve
+        // region then always shows the nearest measurement instead of silently doing nothing.
+        if (best < 0 &&
+            m.X >= _mL && m.X <= _mL + _plotW &&
+            m.Y >= _mT && m.Y <= _mT + _plotH)
+        {
+            double bestDx = double.MaxValue;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                double dx = Math.Abs(MapX(pts[i].X) - m.X);
+                if (dx < bestDx) { bestDx = dx; best = i; }
+            }
         }
         SetHover(best);
     }

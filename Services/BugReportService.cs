@@ -29,7 +29,7 @@ public static class BugReportService
 
     public static async Task SubmitAsync(
         string type, string summary, string description,
-        string email, string version, string os,
+        string email, string version, string os, string githubUser,
         CancellationToken ct = default)
     {
         var payload = JsonSerializer.Serialize(new
@@ -41,6 +41,10 @@ public static class BugReportService
             email,
             version,
             os,
+            // Issue #62 — optional @mention of the submitter. The shared app-feedback Worker
+            // validates it against GitHub's username rules and injects "**Reported by:** @<user>"
+            // into the issue body; an empty value is simply ignored (email-only submitters).
+            github_user = githubUser?.Trim() ?? "",
         });
 
         var req = new HttpRequestMessage(HttpMethod.Post, WorkerUrl)

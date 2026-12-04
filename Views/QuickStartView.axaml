@@ -1,0 +1,76 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="VariLab.Views.QuickStartView">
+
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+
+        <StackPanel Spacing="0" Margin="36,24,36,28">
+
+            <TextBlock Classes="title" Text="Quick Start" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+            <TextBlock TextWrapping="Wrap" Classes="hint"
+                       Text="Work through the tabs left to right. Most fields fill themselves in — click the bold buttons and let VariLab do the work. VariLab expects a folder of already-calibrated, plate-solved FITS frames, all in one filter (it does not calibrate, register, or separate filters itself)."
+                       Margin="0,0,0,20"/>
+
+            <!-- Step 1 -->
+            <TextBlock Classes="h2" Text="Step 1 — Point to your data  (Data tab)" Margin="0,0,0,6"/>
+            <TextBlock TextWrapping="Wrap" Margin="16,0,0,0"
+                       Text="Click Browse next to Target Directory and choose the folder of FITS frames. VariLab reads the first file's header, auto-fills Target Name and Filter, sets the Output Directory to match, and then automatically looks up the target's RA/Dec."/>
+            <TextBlock TextWrapping="Wrap" Margin="16,4,0,12" Classes="hint"
+                       Text="Check Target Name and Filter — trust these over the FITS header if they disagree. If RA/Dec didn't fill in, click Look Up RA/Dec (it tries AAVSO VSX → NASA Exoplanet Archive → SIMBAD). Enter your AAVSO Observer Code here if you'll submit to AAVSO."/>
+
+            <!-- Step 2 -->
+            <TextBlock Classes="h2" Text="Step 2 — Select comparison stars  (Comp Stars tab)" Margin="0,0,0,6"/>
+            <TextBlock TextWrapping="Wrap" Margin="16,0,0,0"
+                       Text="Set Max comp stars (default 10) and click Run. VariLab runs the Stone method — Gaia DR3, AAVSO VSP, APASS, and Gaia GSPC queries, scoring, isolation checks, and on-image PSF validation — and builds a vetted comparison ensemble."/>
+            <TextBlock TextWrapping="Wrap" Margin="16,4,0,12" Classes="hint"
+                       Text="The combined grid marks each star ✓ selected or ✗ rejected (with the reason). If a run stops immediately, read the dialog: it means the field isn't plate-solved, or the resolved target isn't in the frame (often a stale FITS OBJECT header — recheck Target Name/RA/Dec)."/>
+
+            <!-- Step 3 -->
+            <TextBlock Classes="h2" Text="Step 3 — Measure the light curve  (Photometry tab)" Margin="0,0,0,6"/>
+            <TextBlock TextWrapping="Wrap" Margin="16,0,0,0"
+                       Text="Choose Aperture, PSF Fit, or both (they're independent checkboxes), then click Run. Aperture is fast, robust, and the right choice for an isolated target; PSF Fit helps in crowded or cluster fields. If you check both, Aperture runs fully first, then PSF Fit."/>
+            <TextBlock TextWrapping="Wrap" Margin="16,4,0,12" Classes="hint"
+                       Text="First time using PSF Fit, VariLab offers a one-time PSF Engine Setup (a bundled Python environment) — you don't need Python installed. Watch the status line for a 'nearby star' warning, which flags possible blending."/>
+
+            <!-- Step 4 -->
+            <TextBlock Classes="h2" Text="Step 4 — Review and export  (Results tab)" Margin="0,0,0,6"/>
+            <TextBlock TextWrapping="Wrap" Margin="16,0,0,0"
+                       Text="Results runs automatically when Photometry finishes — no button needed. You get a light curve and a phase-folded plot, a quick single-night period estimate, and a full export set (AAVSO .txt, Stellar Variability .png, a four-sheet Excel report, per-star CompDiagnostics, and a labeled field image) written into their own VariLab_Results folder under the Output Directory."/>
+            <TextBlock TextWrapping="Wrap" Margin="16,4,0,2"
+                       Text="Click View Stellar Variability PNG to open the saved plot(s) in-app — if both Aperture and PSF ran, both open, cascaded."/>
+            <TextBlock TextWrapping="Wrap" Margin="16,4,0,12"
+                       Text="Click Vet Magnitude to compare your measured magnitude against the AAVSO AID (same band) and a Gaia-derived magnitude in your band — the comparison is stamped into the PNG, Excel, and text exports."/>
+
+            <!-- Separator -->
+            <Rectangle Height="1" Fill="{StaticResource BrushSep}" Margin="0,8,0,12"/>
+
+            <!-- Period Analysis -->
+            <TextBlock Classes="h2" Text="Finding a period  (Period Analysis tab — Experimental)" Margin="0,0,0,8"/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="A variable's period (≈0.2–1.0 d for RR Lyrae) can't be found from a single night — you need several nights spanning at least ~2 cycles. The Period Analysis tab is standalone: it works from light-curve files you load here, not the current run."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• Load Files (multi-select AAVSO .txt / Report .xlsx) or Load Folder (gathers every per-night export beneath a folder). Loads are cumulative; use Remove Selected or Clear Loaded to manage the list."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• Click Run. The period is adopted by consensus of three methods (multi-harmonic AoV, PDM, multi-term Lomb-Scargle) with a HIGH/MED/LOW confidence, and a Fourier model gives amplitude, mean, epoch, and R21/R31/φ21/φ31."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,12"
+                       Text="• Save Results opens a folder picker and writes a text summary plus periodogram and phase-folded PNGs (white, matplotlib-style)."/>
+
+            <!-- Separator -->
+            <Rectangle Height="1" Fill="{StaticResource BrushSep}" Margin="0,4,0,12"/>
+
+            <!-- Tips -->
+            <TextBlock Classes="h2" Text="Tips" Margin="0,0,0,8"/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• Many targets from one night? Use Tools → Batch Process to run the whole Comp Stars → Photometry → Results pipeline across a list of target names, each into its own subfolder."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• Frames must be calibrated and plate-solved first (e.g. in NINA, PixInsight, or FITS Calibrator). For small/undersampled formats like MObs's 650×500, Astrometry.net plate-solves more reliably than ASTAP."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• All frames in the Target Directory must be the same filter — a mixed-band folder produces a meaningless mixed-band light curve."/>
+            <TextBlock TextWrapping="Wrap" Margin="0,0,0,4"
+                       Text="• The full User Guide (Help → User Guide) explains the Stone method, the photometry pipeline, every export file, and the design decisions behind them — with a built-in search."/>
+
+        </StackPanel>
+    </ScrollViewer>
+
+</UserControl>

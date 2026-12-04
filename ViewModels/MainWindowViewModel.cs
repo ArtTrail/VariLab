@@ -8,21 +8,47 @@ namespace VariLab.ViewModels;
 
 public partial class MainWindowViewModel : ViewModelBase
 {
-    public DataViewModel       Data        { get; }
-    public CompStarsViewModel  CompStars   { get; }
-    public PhotometryViewModel Photometry  { get; }
-    public ResultsViewModel    Results     { get; }
+    public DataViewModel           Data            { get; }
+    public CompStarsViewModel      CompStars       { get; }
+    public PhotometryViewModel     Photometry      { get; }
+    public ResultsViewModel        Results         { get; }
+    /// <summary>Issue #64 — set by MainWindow to open the Field Viewer window.</summary>
+    public Action<FieldViewerViewModel>? OpenFieldViewerFunc { get; set; }
+    public PeriodAnalysisViewModel PeriodAnalysis  { get; }
+    public TransformsViewModel     Transforms      { get; }
+    public BatchViewModel          Batch           { get; }
+
+    /// <summary>The selected main tab (Data=0, Comp Stars=1, Photometry=2, …) — the Batch
+    /// window's Configure Target switches to Comp Stars through this.</summary>
+    [ObservableProperty] private int _selectedTabIndex;
 
     public string Version => AppVersion.Version;
 
-    private readonly AppConfig _cfg = ConfigService.Load();
+    /// <summary>Window title (data-bound) — ecosystem convention vs setting it in code-behind.</summary>
+    public string Title => $"VariLab v{AppVersion.Version}";
+
+    // Issue #42 — shared process-wide instance, not a private Load()'d copy; see ConfigService.Current.
+    private readonly AppConfig _cfg = ConfigService.Current;
 
     public MainWindowViewModel()
     {
-        Data       = new DataViewModel();
-        CompStars  = new CompStarsViewModel(Data);
-        Photometry = new PhotometryViewModel(Data, CompStars);
-        Results    = new ResultsViewModel(Data, CompStars, Photometry);
+        Data           = new DataViewModel();
+        CompStars      = new CompStarsViewModel(Data);
+        Photometry     = new PhotometryViewModel(Data, CompStars);
+        Results        = new ResultsViewModel(Data, CompStars, Photometry);
+        PeriodAnalysis = new PeriodAnalysisViewModel();  // issue #65 — standalone, file-driven tab
+        Transforms     = new TransformsViewModel(Data);   // issue #38
+        Batch          = new BatchViewModel(Data, CompStars, Photometry);
+        Data.Batch     = Batch;
+        // Switching Batch Process off ends any "Configuring … for the batch" strip.
+        Data.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(DataViewModel.IsBatchMode) && !Data.IsBatchMode) Batch.EndConfiguring();
+        };
+
+        // Issue #64 — Field Viewer (frame list + field image + pick target / edit comps), opened
+        // from either the Data or the Comp Stars tab; the window itself is created by MainWindow.
+        CompStars.OpenFieldViewerRequested = () => OpenFieldViewerFunc?.Invoke(new FieldViewerViewModel(Data, CompStars));
 
         // No button click needed: once a photometry pass finishes, immediately run the
         // Results tab's period search (and its auto-export) on the new light curve.
@@ -37,14 +63,14 @@ public partial class MainWindowViewModel : ViewModelBase
             CompStars.Clear();
             Photometry.Clear();
             Results.Clear();
+            // Period Analysis is a standalone, file-driven tab — NOT tied to the current dataset/
+            // target, so a Data-tab change must not wipe its loaded files or result.
         }
         Data.InputDirectoryChanged += ClearDownstreamTabs;
         Data.TargetNameChanged     += ClearDownstreamTabs;
     }
 
-    // ── Update checker (issue #17) ──────────────────────────────────────────
-    // Plain zip/dmg download only — VariLab has no Inno-managed Windows installer (yet), unlike
-    // TransitLab/StarFix, so there is no self-update path to offer here.
+    // ── Update checker (issue #17; self-update via Inno installer added in v1.5.1) ──────────
 
     public Func<Task<string?>>? BrowseUpdateFolderFunc { get; set; }
     public Func<string, string, Task>? ShowInfoFunc { get; set; }
@@ -62,8 +88,36 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private UpdateInfo? _pendingUpdate;
     private UpdateInfo? _pendingInstallerUpdate;
+    private System.Threading.Timer? _dailyUpdateCheckTimer;
+    private DateTime _lastAutoUpdateCheckUtcDate;
 
     public async Task RunStartupUpdateCheckAsync()
+    {
+        _lastAutoUpdateCheckUtcDate = DateTime.UtcNow.Date;
+        await RunAutomaticUpdateCheckAsync();
+        StartDailyUpdateCheckTimer();
+    }
+
+    // Issue #31 — re-check for updates once per UTC day for an always-open instance. Polls every
+    // 30 minutes and fires only when the UTC calendar date has advanced since the last automatic
+    // check, rather than trying to fire a single timer exactly at 00:00 UTC: a long-lived periodic
+    // timer drifts and doesn't reliably survive sleep/resume, whereas "has the date changed?"
+    // polling is robust to both and still lands within 30 minutes of midnight. Matches TransitLab.
+    private void StartDailyUpdateCheckTimer()
+    {
+        var interval = TimeSpan.FromMinutes(30);
+        _dailyUpdateCheckTimer = new System.Threading.Timer(_ =>
+        {
+            if (DateTime.UtcNow.Date <= _lastAutoUpdateCheckUtcDate) return;
+            _lastAutoUpdateCheckUtcDate = DateTime.UtcNow.Date;
+            Avalonia.Threading.Dispatcher.UIThread.Post(async () => await RunAutomaticUpdateCheckAsync());
+        }, null, interval, interval);
+    }
+
+    // Silent when there's nothing new or the user already clicked Skip for this exact version
+    // (persisted). The manual "Check for Updates" button deliberately does NOT consult the skipped
+    // version and always reports its result — an explicit ask should tell the truth.
+    private async Task RunAutomaticUpdateCheckAsync()
     {
         var info = await UpdateService.CheckAsync(Version);
         if (info is null || info.Version == _cfg.SkippedUpdateVersion) return;
@@ -116,6 +170,21 @@ public partial class MainWindowViewModel : ViewModelBase
                 }
             });
             await UpdateService.DownloadFileAsync(_pendingInstallerUpdate.DownloadUrl, destPath, progress, default);
+
+            // Verify the downloaded installer against its detached ECDSA signature before running
+            // anything. A release that ships no .sig, or one that fails to verify, is refused —
+            // the downloaded file is deleted and the user is told to update manually. This is the
+            // gate that stops a tampered/MITM'd installer from being launched silently.
+            UpdateStatusText = "Verifying update signature…";
+            if (string.IsNullOrEmpty(_pendingInstallerUpdate.SignatureUrl) ||
+                !await UpdateService.VerifyInstallerAsync(destPath, _pendingInstallerUpdate.SignatureUrl, default))
+            {
+                try { System.IO.File.Delete(destPath); } catch { }
+                UpdateStatusText    = "Update blocked: signature could not be verified. Please download and install manually.";
+                IsUpdateDownloading = false;
+                IsUpdateDone        = true;
+                return;
+            }
 
             UpdateStatusText = "Installing update — VariLab will close and reopen automatically…";
             UpdateService.LaunchSilentInstall(destPath);

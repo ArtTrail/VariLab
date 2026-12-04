@@ -33,20 +33,62 @@ namespace VariLab.Services;
 public static class GaiaCompService
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    // Gaia TAP queries go through GaiaTapService (180 s timeout, busy-server retry, saved copies).
 
-    // Gaia DR3 TAP sync endpoints — tried in order on failure
-    private static readonly string[] TapEndpoints =
-    [
-        "https://gea.esac.esa.int/tap-server/tap/sync",
-        "https://gaia.ari.uni-heidelberg.de/tap/sync",
-    ];
+    // Target-local Gaia cone (see localTask in FetchAsync): covers the 30" target-match radius
+    // and the 15" neighbor radius, down to Gaia's practical faint limit so a neighbor up to
+    // 3.5 mag fainter than even a faint target is still present.
+    private const double TargetLocalRadiusArcsec = 30.0;
+    private const double TargetLocalMagFloor     = 21.5;
+    // Most target neighbors seeded into the PSF fit (see the neighbor collection in FetchAsync).
+    // A static field, not a const, so the test harness can try other values.
+    private static int MaxTargetNeighbors = 12;
+
+    /// <summary>GET a URL as a string, retrying transient failures — HTTP 5xx (e.g. AAVSO's
+    /// occasional 500 Internal Server Errors during their web-app rollout) and request
+    /// timeouts / network hiccups — with short exponential backoff (1s, 2s). 4xx client errors
+    /// and user cancellation are NOT retried (retrying won't help). After all attempts it throws
+    /// the last failure, so callers' existing failure handling (and the Data-Source-Failed
+    /// prompt) still fires only when the endpoint is genuinely unavailable, not on a blip.</summary>
+    private static async Task<string> GetStringWithRetryAsync(string url, CancellationToken ct, int attempts = 3)
+    {
+        for (int i = 0; ; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var resp = await Http.GetAsync(url, ct);
+                if ((int)resp.StatusCode >= 500 && i < attempts - 1)
+                {
+                    SessionLogService.Write($"[GaiaComp] {(int)resp.StatusCode} {resp.ReasonPhrase} from {url} — retry {i + 1}/{attempts - 1} after backoff");
+                    await Task.Delay(TimeSpan.FromSeconds(1 << i), ct);
+                    continue;
+                }
+                resp.EnsureSuccessStatusCode();
+                return await resp.Content.ReadAsStringAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when ((ex is HttpRequestException || ex is TaskCanceledException) && i < attempts - 1)
+            {
+                SessionLogService.Write($"[GaiaComp] transient error from {url} ({ex.GetType().Name}: {ex.Message}) — retry {i + 1}/{attempts - 1} after backoff");
+                await Task.Delay(TimeSpan.FromSeconds(1 << i), ct);
+            }
+        }
+    }
+
+    // Gaia DR3 TAP servers, retries and saved copies: see GaiaTapService.
 
     // VizieR TAP sync endpoints for APASS DR9
     private static readonly string[] VizierEndpoints =
     [
         "https://tapvizier.u-strasbg.fr/TAPVizieR/tap/sync",
-        "https://tapvizier.cfa.harvard.edu/TAPVizieR/tap/sync",
+        // tapvizier.cfa.harvard.edu removed 2026-11-26: the host no longer resolves. The CfA
+        // mirror's plain VizieR cone service still works and is the fallback (VizierAsuFallback).
     ];
+
+    // Fallback when every TAP endpoint fails: VizieR's ASU cone service on the CfA mirror
+    // (confirmed working 2026-11-26 while Strasbourg's TAP service was not answering).
+    private const string VizierAsuFallback = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv";
 
     // AAVSO filter code → VSP band name
     private static readonly Dictionary<string, string> VspFilterMap =
@@ -60,7 +102,7 @@ public static class GaiaCompService
 
     // APASS DR9 VizieR column pair per filter.
     // NOTE: R, Rc, I, Ic are deliberately absent — APASS publishes Sloan r'/i' only,
-    // which has a ~0.1 mag colour mismatch vs Cousins. Falls through to GSPC for those.
+    // which has a ~0.1 mag color mismatch vs Cousins. Falls through to GSPC for those.
     private static readonly Dictionary<string, (string MagCol, string ErrCol)> ApassFilterMap =
         new(StringComparer.OrdinalIgnoreCase)
     {
@@ -114,7 +156,16 @@ public static class GaiaCompService
         string? Auid,
         double  SepArcsec,
         double? BpRp,
-        double? Ruwe);
+        double? Ruwe,
+        string? VspLabel = null)   // AAVSO chart label, VSP stars only
+    {
+        /// <summary>A catalog name for display: the AAVSO AUID for a VSP
+        /// star, the Gaia DR3 source id otherwise, or "manual" for a comp added by hand.</summary>
+        public string DisplayName =>
+            Auid is not null ? Auid
+                : GaiaId is not null ? $"Gaia DR3 {GaiaId}"
+                : CatalogSource.Equals("VSP", StringComparison.OrdinalIgnoreCase) ? "VSP star" : "manual";
+    }
 
     /// <summary>Image quality metrics derived from the comp star selection pass.</summary>
     public record ImageQualityInfo(
@@ -145,7 +196,78 @@ public static class GaiaCompService
         List<CompStarInfo>?      Stars                 = null,
         ImageQualityInfo?        Quality               = null,
         List<RejectedCompInfo>?  Rejected              = null,
-        string?                  TargetNeighborWarning = null);
+        string?                  TargetNeighborWarning = null,
+        // Close neighbors of the TARGET the PSF-fit engine should seed into every frame's fit
+        // (same purpose as psf_engine.py's own find_target_neighbors, but computed here from the
+        // Gaia query this step ALREADY ran — so the engine can skip its own slow ESA-only re-query).
+        // Non-null (possibly empty) whenever the Gaia field query succeeded; null when it didn't,
+        // in which case the engine falls back to its own (now timeout-bounded) lookup.
+        IReadOnlyList<(double Ra, double Dec)>? TargetNeighbors = null,
+        // Issue #61 — the target's proper-motion-corrected position (observation epoch), when a
+        // Gaia PM was available. Photometry uses this instead of the raw catalog RA/Dec so a
+        // high-PM target is measured where it actually sits; null = no correction (use raw).
+        double? TargetRaCorrected = null,
+        double? TargetDecCorrected = null,
+        // The target's own Gaia DR3 magnitude and color (from the match above), so downstream
+        // code can transform them to the observed band for magnitude vetting without re-querying.
+        double? TargetGMag = null,
+        double? TargetBpRp = null,
+        // The target's own row for the Comp Stars tab and the Field Viewer tooltip, measured the
+        // same way as the comps so the two can be compared side by side.
+        TargetStarInfo? Target = null,
+        // Other stars on the frame in the comp search's brightness window, with why each wasn't
+        // used — for the Field Viewer's tooltips and one-click manual comps.
+        List<FieldStarInfo>? FieldStars = null,
+        // Every Gaia star the search downloaded (field query + the deeper cone around the target),
+        // at the observation epoch: the Aperture Preview checks these for neighbors that fall
+        // inside a star's aperture or annulus.
+        List<CatalogStar>? FieldCatalog = null);
+
+    /// <summary>A Gaia star's position (observation epoch) and G magnitude.</summary>
+    public record CatalogStar(double Ra, double Dec, double G, string? GaiaId);
+
+    /// <summary>A star the comp search considered (same brightness window) but did not use.</summary>
+    public record FieldStarInfo(
+        double  Ra,              // observation epoch
+        double  Dec,
+        int     X,               // reference-frame pixel
+        int     Y,
+        string? GaiaId,
+        string? Auid,            // set when it is an AAVSO VSP sequence star
+        string? VspLabel,
+        double? GMag,
+        double? BpRp,
+        double? Ruwe,
+        double? Mag,             // best catalog magnitude in the observed band (VSP, APASS, then Gaia)
+        string? MagSource,
+        string  Reason,          // why it wasn't used
+        double  SepArcsec)
+    {
+        public string DisplayName =>
+            Auid is not null ? Auid
+            : GaiaId is not null ? $"Gaia DR3 {GaiaId}" : "unnamed";
+    }
+
+    /// <summary>The target measured like a comp: position on the reference frame, its Gaia DR3
+    /// match, an estimated magnitude in the observed band, and the PSF check on the frame.</summary>
+    public record TargetStarInfo(
+        int?    X,
+        int?    Y,
+        double  Ra,
+        double  Dec,
+        string? GaiaId,
+        double? GMag,
+        double? BpRp,
+        double? Ruwe,
+        double? EstMag,          // Gaia G + BP-RP transformed to the observed band (null if not transformable)
+        string? EstMagSource,    // e.g. "Gaia→V"
+        double? FwhmPx,
+        double? Snr,
+        double? PeakAdu,
+        bool    Saturated)
+    {
+        public string DisplayName => GaiaId is not null ? $"Gaia DR3 {GaiaId}" : "no Gaia match";
+    }
 
     // ── Internal candidate model ──────────────────────────────────────────────
 
@@ -154,6 +276,7 @@ public static class GaiaCompService
         // Catalog identity
         public string? GaiaId           { get; set; }
         public string? Auid             { get; set; }
+        public string? VspLabel         { get; set; }   // the label printed on the AAVSO chart (e.g. "111")
         public string  Source           { get; set; } = "Gaia";   // "VSP" | "Gaia"
 
         // Sky position
@@ -233,7 +356,8 @@ public static class GaiaCompService
         Func<string, string, Task<bool>>? confirmOnSourceFailure = null,
         Func<double, double, double, double, double, double, Task>? notifyTargetNotInFrame = null,
         Func<double, double, int, int, int, int, Task>? notifyTargetOffFrame = null,
-        CancellationToken   ct           = default)
+        CancellationToken   ct           = default,
+        double              targetEpoch  = 2000.0)   // epoch of targetRa/targetDec (see MatchTarget)
     {
         // Asks the user (via confirmOnSourceFailure, if wired) whether to keep going after a
         // data source fails outright — rather than silently falling back to whatever else did
@@ -245,7 +369,7 @@ public static class GaiaCompService
             if (confirmOnSourceFailure is null) return true;
             bool cont = await confirmOnSourceFailure(source, message);
             if (!cont)
-                Log($"[Stone] ✗  Cancelled by user after {source} failure", logProgress);
+                Log($"[Stone] ✗  Canceled by user after {source} failure", logProgress);
             return cont;
         }
 
@@ -254,7 +378,7 @@ public static class GaiaCompService
         // ── Pipeline header ───────────────────────────────────────────────────
         Log("[Stone] ══════════════════════════════════════════════════════════", logProgress);
         Log($"[Stone] Comp Star Selection  |  Stone method (Gaia DR3 + APASS + GSPC{(useVsp ? " + VSP" : "")})  |  Max comps: {maxCompStars}", logProgress);
-        Log($"[Stone] Target: RA={targetRa:F6}  Dec={targetDec:F6}  |  Filter: {filterCode}", logProgress);
+        Log($"[Stone] Target: RA={targetRa:F6}  Dec={targetDec:F6}  (epoch {targetEpoch:F2})  |  Filter: {filterCode}", logProgress);
         Log($"[Stone] FITS: {System.IO.Path.GetFileName(fitsPath)}", logProgress);
         Log("[Stone] ══════════════════════════════════════════════════════════", logProgress);
 
@@ -289,6 +413,11 @@ public static class GaiaCompService
         int? targetXPx = null, targetYPx = null;
         var tPx = WcsService.SkyToPixel(wcs, targetRa, targetDec);
         if (tPx.HasValue) { targetXPx = tPx.Value.X; targetYPx = tPx.Value.Y; }
+
+        // Issue #61 — the target's proper-motion-corrected sky position (observation epoch),
+        // filled in once the target's Gaia match is known below. Null when no PM is available;
+        // callers then fall back to the raw catalog position (no behavior change).
+        double? targetRaCorr = null, targetDecCorr = null;
 
         // ── FOV from WCS pixel scale ──────────────────────────────────────────
         double scaleRaDeg  = Math.Sqrt(wcs.Cd11 * wcs.Cd11 + wcs.Cd21 * wcs.Cd21);
@@ -370,6 +499,14 @@ public static class GaiaCompService
         double vspMagLimitEarly = Math.Min(MagFloor, 16.0);
 
         var gaiaTask  = QueryGaiaAsync(targetRa, targetDec, fovRadiusDeg * 1.1, MagFloor, progress, ct);
+        // Small, uncapped cone around the TARGET only. The field query above is capped at the
+        // 2000 brightest stars, which in a dense field (NGC 5139: 27,000 stars G<17 in the cone,
+        // 2000th brightest G≈13.5) leaves every typical target out entirely — the target then
+        // matched a much brighter star 7" away, and its real close neighbors were never seeded
+        // into the PSF fit. This query decides the target's own Gaia match, the neighbor warning
+        // and the PSF neighbor list; the field query still supplies the comp candidates.
+        var localTask = QueryGaiaAsync(targetRa, targetDec, TargetLocalRadiusArcsec / 3600.0,
+                                       TargetLocalMagFloor, null, ct, maxRec: 5000);
         var vspTask   = useVsp
             ? QueryVspAsync(targetRa, targetDec, fovArcmin, filterCode, vspMagLimitEarly, ct)
             : Task.FromResult<(List<GaiaCandidate> Stars, string Message, bool Failed)>(([], "", false));
@@ -406,7 +543,7 @@ public static class GaiaCompService
             bool cont = await ConfirmContinueAsync("Gaia DR3",
                 $"Gaia DR3 is the primary source of comp-star candidates — every other source only enriches or replaces magnitudes on top of it. It failed on all mirrors:\n\n{gaiaError}\n\nWithout it, this run will likely produce a much smaller or empty ensemble.");
             if (!cont)
-                return new CompResult([], "✗  Cancelled by user — Gaia DR3 query failed");
+                return new CompResult([], "✗  Canceled by user — Gaia DR3 query failed");
         }
 
         // ── Progress: Gaia stage done ─────────────────────────────────────────
@@ -419,22 +556,80 @@ public static class GaiaCompService
                 ? "⟳  Gaia unavailable — querying VSP + APASS…"
                 : "⟳  Gaia unavailable — querying APASS…");
 
-        // ── Target star in Gaia table ─────────────────────────────────────────
-        double? targetGMag = null, targetBpRp = null;
+        // ── Target-local Gaia table (uncapped, see localTask) ──────────────────
+        // Falls back to the field table if the local query failed, which is the pre-fix behavior.
+        List<GaiaCandidate>? targetTable = gaiaTable;
         if (gaiaOk)
         {
-            var nearest = gaiaTable!
-                .Where(s => s.GMag.HasValue)
-                .OrderBy(s => SepArcsec(targetRa, targetDec, s.Ra, s.Dec))
-                .FirstOrDefault();
+            try
+            {
+                var local = await localTask;
+                if (local is not null && local.Count > 0)
+                {
+                    targetTable = local;
+                    Log($"[Stone]   Target-local Gaia cone: r={TargetLocalRadiusArcsec:F0}\"  " +
+                        $"{local.Count} stars to G<{TargetLocalMagFloor:F1}", logProgress);
+                }
+                else
+                    Log("[Stone]   Target-local Gaia cone returned nothing — using the field table for the target", logProgress);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                Log($"[Stone]   Target-local Gaia cone failed ({ex.Message}) — using the field table for the target", logProgress);
+            }
+            if (gaiaTable!.Count >= 2000)
+                Log($"[Stone]   Note: field query hit its 2000-star cap (faintest G={gaiaTable.Max(s => s.GMag ?? 0):F2}) — " +
+                    "comp candidates and their isolation checks only see stars brighter than that", logProgress);
+        }
+        else
+        {
+            // Not awaited on this path; observe any fault so it isn't left unobserved.
+            _ = localTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
 
-            if (nearest is not null && SepArcsec(targetRa, targetDec, nearest.Ra, nearest.Dec) < 30.0)
+        // ── Target star in Gaia table ─────────────────────────────────────────
+        double? targetGMag = null, targetBpRp = null;
+        GaiaCandidate? targetGaiaMatch = null;   // the Gaia source the TARGET itself matched to
+        if (gaiaOk)
+        {
+            var nearest = MatchTarget(targetTable!, targetRa, targetDec, targetEpoch);
+            if (nearest is not null)
             {
                 targetGMag = nearest.GMag;
                 targetBpRp = nearest.BpRp;
+                targetGaiaMatch = nearest;   // exclude THIS source from the neighbor checks by identity
                 Log($"[Stone]   Target Gaia match: G={targetGMag:F2}  BP-RP={targetBpRp?.ToString("F2") ?? "—"}  " +
                     $"({(targetBpRp.HasValue ? "color matching ACTIVE" : "no BP-RP — color match disabled")})",
                     logProgress);
+
+                // Issue #61 — proper-motion correct the TARGET to the observation epoch, using
+                // the proper motion from the target's own Gaia match. The comp stars are already
+                // PM-corrected (see ApplyPm below); this brings the target in line so a high-PM
+                // star lands on where it actually sits in the frame, not its catalog position.
+                // Applied from the position's own epoch (targetEpoch): 2000.0 for a catalog
+                // position (VSX RA2000/Dec2000, SIMBAD ICRS J2000, manual entry); the frames'
+                // date for a position picked on an image or already corrected at Look Up — so
+                // such a position is never shifted a second time.
+                // The catalog star stays the target (we only shift it by PM — we do NOT switch to
+                // the Gaia source position, so a 30" match can never relocate the target). A no-op
+                // (sub-pixel) for distant, low-PM targets, and a no-op if the match lacks PM.
+                if (nearest.PmRa.HasValue && nearest.PmDec.HasValue)
+                {
+                    var (tRaPm, tDecPm) = ApplyPm(targetRa, targetDec, nearest.PmRa, nearest.PmDec, targetEpoch, obsEpoch);
+                    var tPxPm = WcsService.SkyToPixel(wcs, tRaPm, tDecPm);
+                    if (tPxPm.HasValue)
+                    {
+                        double shiftArcsec = SepArcsec(targetRa, targetDec, tRaPm, tDecPm);
+                        targetXPx = tPxPm.Value.X;
+                        targetYPx = tPxPm.Value.Y;
+                        targetRaCorr = tRaPm;      // issue #61 — passed to photometry downstream
+                        targetDecCorr = tDecPm;
+                        Log($"[Stone]   Target PM correction: epoch {targetEpoch:F1} → {obsEpoch:F1}  " +
+                            $"(pmRA={nearest.PmRa:F1} pmDec={nearest.PmDec:F1} mas/yr  →  shift {shiftArcsec:F2}\")",
+                            logProgress);
+                    }
+                }
             }
             else
             {
@@ -452,18 +647,32 @@ public static class GaiaCompService
         // and V1615 Cen, both of which would have tripped this check immediately. Non-blocking:
         // unlike a rejected comp candidate, there's no fallback target to try instead.
         string? targetNeighborWarning = null;
-        if (gaiaOk && gaiaTable is not null)
+        // Neighbors to hand the PSF-fit engine so it can skip its own slow ESA Gaia re-query (see
+        // CompResult.TargetNeighbors). null until the Gaia query is confirmed to have run; once it
+        // has, it's a real (possibly empty) list, which the engine trusts in place of its own lookup.
+        List<(double Ra, double Dec)>? targetNeighbors = null;
+        if (gaiaOk && targetTable is not null)
         {
             int    tgtNstars       = hdr?.GetInt("NSTARS") ?? 0;
             double tgtIsoThreshold = tgtNstars > 500 ? 10.0 : 15.0;
 
             GaiaCandidate? worstNeighbor = null;
             double         worstExcess   = 0;
-            foreach (var nb in gaiaTable)
+            foreach (var nb in targetTable)
             {
                 if (!nb.GMag.HasValue) continue;
+                // Same depth as the field query this warning was designed against (G<17), so the
+                // deeper target-local table doesn't turn every faint background star into a warning.
+                if (nb.GMag.Value >= MagFloor) continue;
                 double nbSep = SepArcsec(targetRa, targetDec, nb.Ra, nb.Dec);
-                if (nbSep < 0.5) continue;   // the target's own Gaia match
+                // Exclude the target's OWN Gaia source by identity, not by a fixed distance. The
+                // catalog position can sit ~0.5–1" off the real star (proper motion over the
+                // J2000→obs baseline on a high-PM target, or an imprecise catalog position), so a
+                // distance cutoff mis-flags the target itself as a phantom companion — seen on
+                // KELT-8, whose own source at 0.55" tripped the old 0.5" cutoff and produced a
+                // bogus "neighbor" warning. Fall back to the distance cutoff only when the target
+                // had no Gaia match to identify.
+                if (targetGaiaMatch is not null ? ReferenceEquals(nb, targetGaiaMatch) : nbSep < 0.5) continue;
                 double diff = 12.0 - nb.GMag.Value;
                 double excl = diff > 0 ? tgtIsoThreshold + diff * 30.0 : tgtIsoThreshold;
                 if (nbSep >= excl) continue;
@@ -483,16 +692,68 @@ public static class GaiaCompService
                     "consider PSF Fit mode, or treat amplitude/mean-mag results here with caution.";
                 Log($"[Stone]   {targetNeighborWarning}", logProgress);
             }
+
+            // Collect the neighbor set to seed into the PSF fit, using the SAME criteria as
+            // psf_engine.py's find_target_neighbors (radius 15", keep sources no more than 3.5 mag
+            // fainter than the target, exclude the target's own match at <1.5"), sorted closest-first
+            // — so the engine gets an identical list to what it would have queried itself, minus the
+            // slow round-trip to ESA. Empty (not null) when the target's own Gaia magnitude couldn't
+            // be pinned down, matching find_target_neighbors' "keep none to be safe" behavior.
+            const double neighborRadiusArcsec = 15.0;   // psf_engine.py neighbor_search_radius_arcsec default
+            // #78: 2.0, not 3.5. Once the target-local cone made the list complete (no longer cut off
+            // by the field query's 2000-row cap), 3.5 mag pulled in many faint stars 2-3" from the
+            // target; fitting them stole the target's light (M15 V0821: PSF-Aperture -0.05 -> -0.40,
+            // scatter 2.5x) and slowed the fit badly (NGC 5139 V1685, 57 neighbors: ~7 min/frame).
+            // At 2.0 V0821 is back to -0.03 with Aperture-level scatter, V0804 unchanged.
+            const double neighborMaxDeltaMag  = 2.0;    // same as find_target_neighbors max_delta_mag default
+            var collected = new List<(double Ra, double Dec, double Sep, double Score)>();
+            if (targetGMag.HasValue)
+            {
+                foreach (var nb in targetTable)
+                {
+                    if (!nb.GMag.HasValue) continue;
+                    double nbSep = SepArcsec(targetRa, targetDec, nb.Ra, nb.Dec);
+                    if (nbSep > neighborRadiusArcsec) continue;                              // out of radius
+                    // Exclude the target's own source by identity (see the warning loop above), so
+                    // the engine is never handed the target itself as a phantom neighbor to fit a
+                    // second component on. When identified, this also lets a GENUINE companion
+                    // closer than 1.5" be seeded for deblending instead of being dropped as "self".
+                    if (targetGaiaMatch is not null ? ReferenceEquals(nb, targetGaiaMatch) : nbSep < 1.5) continue;
+                    if (nb.GMag.Value > targetGMag.Value + neighborMaxDeltaMag) continue;    // too faint to matter
+                    // How much light this star can spill onto the target: its brightness relative to
+                    // the target over distance squared (floored at 1" so a sub-arcsecond companion
+                    // doesn't swamp the ranking with an infinite score).
+                    double score = Math.Pow(10, -0.4 * (nb.GMag.Value - targetGMag.Value)) / Math.Pow(Math.Max(nbSep, 1.0), 2);
+                    collected.Add((nb.Ra, nb.Dec, nbSep, score));
+                }
+                // #78 follow-up: cap the count. In a cluster core the complete list can hold 30-40+
+                // stars and the PSF fit time grows steeply with it (NGC 5139 V1685, 31 neighbors:
+                // ~50 s/frame; V1668, 42: ~3.4 min/frame — a full night would take a day). Keep the
+                // ones that matter most to the target's flux, then hand them over closest-first.
+                if (collected.Count > MaxTargetNeighbors)
+                {
+                    Log($"[Stone]   Target has {collected.Count} Gaia neighbors within {neighborRadiusArcsec:F0}\" " +
+                        $"(≤{neighborMaxDeltaMag:F1} mag fainter); the PSF fit uses the {MaxTargetNeighbors} that affect it most.", logProgress);
+                    collected = collected.OrderByDescending(c => c.Score).Take(MaxTargetNeighbors).ToList();
+                }
+                collected.Sort((a, b) => a.Sep.CompareTo(b.Sep));
+            }
+            targetNeighbors = collected.Select(c => (c.Ra, c.Dec)).ToList();
         }
 
         // ── Build Gaia comp candidates ────────────────────────────────────────
-        // Faint-end window: +3.0 mag (wide pool; scorer penalises dimmer stars)
+        // Faint-end window: +3.0 mag (wide pool; scorer penalizes dimmer stars)
         var    gaiaCandidates = new List<GaiaCandidate>();
         double ruweUsed       = 1.4;   // whichever tier was actually applied (logged below)
+        // Why each Gaia star in the brightness window was NOT chosen (by Gaia source id), for the
+        // Field Viewer's "other stars" tooltips. Filled in by each stage that drops a star.
+        var    whyNot         = new Dictionary<string, string>();
+        double fieldMagMin    = double.NaN, fieldMagMax = double.NaN;
         if (gaiaOk)
         {
             double magMin = targetGMag.HasValue ? targetGMag.Value - 2.0 :  8.0;
             double magMax = targetGMag.HasValue ? targetGMag.Value + 3.0 : 16.0;
+            fieldMagMin = magMin; fieldMagMax = magMax;
 
             int nVariable = gaiaTable!.Count(s => s.IsVariable);
 
@@ -552,6 +813,15 @@ public static class GaiaCompService
                 s.FluxOverError.HasValue   &&
                 s.FluxOverError.Value <= FoeFloor);
 
+            var kept = new HashSet<GaiaCandidate>(gaiaCandidates);
+            foreach (var s in gaiaTable!)
+            {
+                if (s.GaiaId is null || !s.GMag.HasValue || s.GMag.Value < magMin || s.GMag.Value > magMax || kept.Contains(s)) continue;
+                whyNot[s.GaiaId] = s.IsVariable ? "flagged as variable by Gaia"
+                    : (s.Ruwe ?? 1.0) >= ruweUsed ? $"RUWE {s.Ruwe:F2} is above the limit ({ruweUsed:F1}): possible unresolved companion"
+                    : "Gaia photometry too uncertain (flux/error ≤ 200)";
+            }
+
             var magValues = gaiaCandidates.Select(s => s.GMag!.Value).ToList();
             Log($"[Stone]   Quality filter (RUWE<{ruweUsed:F1}, FOE>{FoeFloor:F0}, mag [{magMin:F1}..{magMax:F1}]):", logProgress);
             Log($"[Stone]     {gaiaTable!.Count} → {gaiaCandidates.Count} candidates" +
@@ -579,7 +849,7 @@ public static class GaiaCompService
                 bool cont = await ConfirmContinueAsync("AAVSO VSP",
                     $"AAVSO's vetted comparison-star sequence (VSP) failed to respond:\n\n{vspMsg}\n\nWithout it, comp magnitudes for this run will fall back to APASS or the less-precise Gaia G→V conversion, and VSP's independently-vetted candidates won't be available.");
                 if (!cont)
-                    return new CompResult([], "✗  Cancelled by user — AAVSO VSP query failed");
+                    return new CompResult([], "✗  Canceled by user — AAVSO VSP query failed");
             }
         }
 
@@ -673,7 +943,10 @@ public static class GaiaCompService
                     $"{gaiaCandidates.Count} → {vsxSafe.Count} candidates " +
                     $"({vsxExcluded.Count} excluded)", logProgress);
                 foreach (var (cand, vName) in vsxExcluded)
+                {
                     Log($"[Stone]     ✗  {CandLabel(cand)}  [{vName}]", logProgress);
+                    if (cand.GaiaId is not null) whyNot[cand.GaiaId] = $"known variable star (VSX: {vName})";
+                }
                 gaiaCandidates = vsxSafe;
             }
             else
@@ -707,7 +980,7 @@ public static class GaiaCompService
             bool cont = await ConfirmContinueAsync("APASS DR9",
                 $"APASS DR9 (VizieR) failed on all mirrors:\n\n{apassMsg}\n\nWithout it, comp magnitudes for stars with no VSP or GSPC value will fall straight through to the least-precise Gaia G→V conversion.");
             if (!cont)
-                return new CompResult([], "✗  Cancelled by user — APASS DR9 query failed");
+                return new CompResult([], "✗  Canceled by user — APASS DR9 query failed");
         }
 
         // ── Merge all candidates ──────────────────────────────────────────────
@@ -735,7 +1008,11 @@ public static class GaiaCompService
         var inFrame = new List<GaiaCandidate>();
         foreach (var c in allCandidates)
         {
-            if (c.IsVariable) continue;
+            if (c.IsVariable)
+            {
+                if (c.GaiaId is not null) whyNot[c.GaiaId] = "flagged as variable by Gaia";
+                continue;
+            }
 
             var (ra, dec) = ApplyPm(c.Ra, c.Dec, c.PmRa, c.PmDec, c.RefEpoch, obsEpoch);
             var px = WcsService.SkyToPixel(wcs, ra, dec);
@@ -744,7 +1021,11 @@ public static class GaiaCompService
             var (x, y) = px.Value;
             if (naxis1 > 0 && naxis2 > 0 &&
                 (x < marginX || x > naxis1 - marginX ||
-                 y < marginY || y > naxis2 - marginY)) continue;
+                 y < marginY || y > naxis2 - marginY))
+            {
+                if (c.GaiaId is not null) whyNot[c.GaiaId] = "too close to the frame edge (outer 5%)";
+                continue;
+            }
 
             // Persist the PM-corrected (observation-epoch) sky position — this is
             // what downstream multi-frame photometry should re-project via each
@@ -771,6 +1052,7 @@ public static class GaiaCompService
         double isoThreshold  = nstars > 500 ? 10.0 : 15.0;
 
         var isolated = new List<GaiaCandidate>();
+        var notIsolated = new List<(GaiaCandidate C, string Why)>();
         foreach (var c in inFrame)
         {
             if (!gaiaOk || gaiaTable is null) { isolated.Add(c); continue; }
@@ -784,10 +1066,18 @@ public static class GaiaCompService
                 if (nbSep < 0.5) continue;
                 double diff   = 12.0 - nb.GMag.Value;
                 double excl   = diff > 0 ? isoThreshold + diff * 30.0 : isoThreshold;
-                if (nbSep < excl) { ok = false; break; }
+                if (nbSep < excl)
+                {
+                    ok = false;
+                    notIsolated.Add((c, $"a neighbor is too close (G {nb.GMag.Value:F1}, {nbSep:F0}\" away; limit {excl:F0}\")"));
+                    break;
+                }
             }
             if (ok) isolated.Add(c);
         }
+        if (isolated.Count > 0)   // (when all fail, the filter is relaxed below and none is dropped)
+            foreach (var (c, why) in notIsolated)
+                if (c.GaiaId is not null) whyNot[c.GaiaId] = why;
 
         Log($"[Stone]   Isolation check (threshold={isoThreshold:F0}\"): {inFrame.Count} → {isolated.Count} isolated", logProgress);
         if (isolated.Count < inFrame.Count)
@@ -861,9 +1151,10 @@ public static class GaiaCompService
             double dMag = (targetGMag.HasValue && c.GMag.HasValue)
                 ? c.GMag.Value - targetGMag.Value : double.NaN;
             string dMagStr = double.IsNaN(dMag) ? "   —  " : $"{dMag:+0.00;-0.00}";
-            Log($"[Stone]   {_rank,-5} {c.Score:F3,-7} {c.GMag?.ToString("F2") ?? "—",-6} {dMagStr,-7} " +
+            // Alignment before format ({x,-7:F3}); the reverse order printed "F3-7" literally.
+            Log($"[Stone]   {_rank,-5} {c.Score,-7:F3} {c.GMag?.ToString("F2") ?? "—",-6} {dMagStr,-7} " +
                 $"{c.BpRp?.ToString("F2") ?? "—",-6} {c.Ruwe?.ToString("F2") ?? "—",-5} " +
-                $"{c.SeparationArcsec:F0,-7} {CandLabel(c)}",
+                $"{c.SeparationArcsec,-7:F0} {CandLabel(c)}",
                 logProgress);
             _rank++;
         }
@@ -928,6 +1219,12 @@ public static class GaiaCompService
             }
         }
 
+        foreach (var c in backfill)
+            if (c.GaiaId is not null)
+                whyNot[c.GaiaId] = selected.Count >= maxCompStars
+                    ? $"not needed: the comp list was already full ({maxCompStars})"
+                    : "too close to another comp star";
+
         if (selected.Count == 0)
         {
             SessionLogService.Write("[GaiaComp] No candidates survived spatial deduplication");
@@ -988,6 +1285,7 @@ public static class GaiaCompService
         float[,]? imageData     = null;
         double    saturationAdu = 60_000;
         double    gainEPerAdu   = 1.0;
+        double    readNoiseE    = 0.0;   // issue #33 — set from header/config once the header is read
 
         try
         {
@@ -996,10 +1294,11 @@ public static class GaiaCompService
             {
                 saturationAdu = PsfService.EstimateSaturation(hdr);
                 gainEPerAdu   = PsfService.GetGain(hdr);
+                readNoiseE    = PsfService.GetReadNoise(hdr);
             }
             if (imageData != null)
                 Log($"[Stone]   FITS pixels: {imageData.GetLength(1)}×{imageData.GetLength(0)} px  |  " +
-                    $"sat={saturationAdu:F0} ADU  |  gain={gainEPerAdu:F2} e-/ADU",
+                    $"sat={saturationAdu:F0} ADU  |  gain={gainEPerAdu:F2} e-/ADU  |  RN={readNoiseE:F1} e-",
                     logProgress);
             else
                 Log("[Stone]   ⚠  FITS pixel read returned null — PSF validation skipped", logProgress);
@@ -1024,7 +1323,7 @@ public static class GaiaCompService
                     if (!s.XPixel.HasValue || !s.YPixel.HasValue) continue;
                     var psf = PsfService.Measure(
                         imageData, s.XPixel.Value, s.YPixel.Value,
-                        saturationAdu, gainEPerAdu);
+                        saturationAdu, gainEPerAdu, readNoiseE);
                     s.FwhmX   = psf.FwhmX;
                     s.FwhmY   = psf.FwhmY;
                     s.FwhmPx  = psf.FwhmMean;
@@ -1127,7 +1426,7 @@ public static class GaiaCompService
             {
                 targetPsf = PsfService.Measure(
                     imageData, targetXPx.Value, targetYPx.Value,
-                    saturationAdu, gainEPerAdu);
+                    saturationAdu, gainEPerAdu, readNoiseE);
                 Log($"[Stone]", logProgress);
                 Log($"[Stone] ── Target PSF ────────────────────────────────────────────────────", logProgress);
                 Log($"[Stone]   pixel: ({targetXPx},{targetYPx})  FWHM={targetPsf.FwhmMean:F1}px  " +
@@ -1212,7 +1511,8 @@ public static class GaiaCompService
                 Auid:          c.Auid,
                 SepArcsec:     c.SeparationArcsec,
                 BpRp:          c.BpRp,
-                Ruwe:          c.Ruwe));
+                Ruwe:          c.Ruwe,
+                VspLabel:      c.VspLabel));
         }
 
         if (pairs.Count == 0)
@@ -1305,8 +1605,87 @@ public static class GaiaCompService
         Log($"[Stone]    Total elapsed: {_sw.Elapsed.TotalSeconds:F1}s", logProgress);
         Log($"[Stone] ══════════════════════════════════════════════════════════", logProgress);
 
+        // ── Other stars for the Field Viewer ("why wasn't this one used?") ─────
+        // Gaia stars in the same brightness window the comp search used, on the frame, that are
+        // neither a selected comp, a PSF-rejected candidate (already shown with its reason), nor
+        // the target — each with its catalog data and the stage that dropped it. Capped at the
+        // 50 nearest the target so a cluster field stays readable.
+        var fieldStars = new List<FieldStarInfo>();
+        if (gaiaOk && gaiaTable is not null && !double.IsNaN(fieldMagMin))
+        {
+            var taken = stars.Select(s => ((double)s.X, (double)s.Y))
+                .Concat((rejected ?? []).Select(r => ((double)r.X, (double)r.Y))).ToList();
+            var vspById = vspCandidates.Where(v => v.GaiaId is not null)
+                .GroupBy(v => v.GaiaId!).ToDictionary(g => g.Key, g => g.First());
+            foreach (var s in gaiaTable)
+            {
+                if (!s.GMag.HasValue || s.GMag.Value < fieldMagMin || s.GMag.Value > fieldMagMax) continue;
+                // The target's match may come from the separate target-local query (a different
+                // object for the same star), so compare by Gaia id, not by reference.
+                if (ReferenceEquals(s, targetGaiaMatch) ||
+                    (s.GaiaId is not null && s.GaiaId == targetGaiaMatch?.GaiaId)) continue;
+                // Stars that went through the frame projection were already moved to the
+                // observation epoch in place (Ra/Dec + pixel set); the rest are still at 2016.
+                var (ra, dec) = s.XPixel.HasValue ? (s.Ra, s.Dec)
+                    : ApplyPm(s.Ra, s.Dec, s.PmRa, s.PmDec, s.RefEpoch ?? 2016.0, obsEpoch);
+                var px = WcsService.SkyToPixel(wcs, ra, dec);
+                if (px is null) continue;
+                var (x, y) = px.Value;
+                if (naxis1 > 0 && naxis2 > 0 && (x < 0 || y < 0 || x >= naxis1 || y >= naxis2)) continue;
+                if (taken.Any(t => Math.Abs(t.Item1 - x) <= 4 && Math.Abs(t.Item2 - y) <= 4)) continue;
+
+                double sep = SepArcsec(targetRaCorr ?? targetRa, targetDecCorr ?? targetDec, ra, dec);
+                vspById.TryGetValue(s.GaiaId ?? "", out var vsp);
+                string reason = s.GaiaId is not null && whyNot.TryGetValue(s.GaiaId, out var w) ? w
+                    : sep < 30.0 ? "too close to the target (within 30\")"
+                    : "not chosen";
+
+                // Best available catalog magnitude in the observed band: VSP, then APASS, then Gaia.
+                double? mag = null; string? magSrc = null;
+                if (vsp?.VspMag is { } vm) { mag = vm; magSrc = "VSP"; }
+                else
+                {
+                    var ap = apassStars.Select(a => (a, d: SepArcsec(a.Ra, a.Dec, s.Ra, s.Dec)))
+                        .Where(z => z.d <= 2.5).OrderBy(z => z.d).Select(z => z.a).FirstOrDefault();
+                    if (ap is not null) { mag = ap.Mag; magSrc = "APASS"; }
+                    else if (GaiaBandTransform.ToBand(s.GMag, s.BpRp, filterCode) is { } gm) { mag = gm; magSrc = $"Gaia→{filterCode}"; }
+                }
+
+                fieldStars.Add(new FieldStarInfo(ra, dec, (int)x, (int)y, s.GaiaId,
+                    vsp?.Auid, vsp?.VspLabel, s.GMag, s.BpRp, s.Ruwe, mag, magSrc, reason, sep));
+            }
+            fieldStars = PickAltComps(fieldStars, naxis1, naxis2, 50);
+        }
+
+        var fieldCatalog = new List<CatalogStar>();
+        if (gaiaOk)
+        {
+            var seen = new HashSet<string>();
+            foreach (var s in (gaiaTable ?? []).Concat(targetTable ?? []))
+            {
+                if (!s.GMag.HasValue) continue;
+                if (s.GaiaId is not null && !seen.Add(s.GaiaId)) continue;
+                var (ra, dec) = s.XPixel.HasValue ? (s.Ra, s.Dec)
+                    : ApplyPm(s.Ra, s.Dec, s.PmRa, s.PmDec, s.RefEpoch ?? 2016.0, obsEpoch);
+                fieldCatalog.Add(new CatalogStar(ra, dec, s.GMag.Value, s.GaiaId));
+            }
+        }
+
+        double? targetEst = GaiaBandTransform.ToBand(targetGMag, targetBpRp, filterCode);
+        var targetInfo = new TargetStarInfo(
+            X: targetXPx, Y: targetYPx,
+            Ra: targetRaCorr ?? targetRa, Dec: targetDecCorr ?? targetDec,
+            GaiaId: targetGaiaMatch?.GaiaId, GMag: targetGMag, BpRp: targetBpRp, Ruwe: targetGaiaMatch?.Ruwe,
+            EstMag: targetEst, EstMagSource: targetEst.HasValue ? $"Gaia→{filterCode}" : null,
+            FwhmPx: targetPsf is { FwhmMean: > 0 } ? targetPsf.FwhmMean : null,
+            Snr: targetPsf is { Snr: > 0 } ? targetPsf.Snr : null,
+            PeakAdu: targetPsf?.PeakAdu,
+            Saturated: targetPsf?.Saturated ?? false);
+
         return new CompResult(pairs, msg, GaiaUsed: gaiaOk, Stars: stars, Quality: quality, Rejected: rejected,
-            TargetNeighborWarning: targetNeighborWarning);
+            TargetNeighborWarning: targetNeighborWarning, TargetNeighbors: targetNeighbors,
+            TargetRaCorrected: targetRaCorr, TargetDecCorrected: targetDecCorr,
+            TargetGMag: targetGMag, TargetBpRp: targetBpRp, Target: targetInfo, FieldStars: fieldStars, FieldCatalog: fieldCatalog);
     }
 
     // ── Gaia DR3 TAP query ────────────────────────────────────────────────────
@@ -1315,8 +1694,13 @@ public static class GaiaCompService
         double             ra,          double dec,
         double             radiusDeg,   double magFloor,
         IProgress<string>? progress,
-        CancellationToken  ct)
+        CancellationToken  ct,
+        int                maxRec = 2000)
     {
+        var raS  = ra.ToString("F6", CultureInfo.InvariantCulture);
+        var decS = dec.ToString("F6", CultureInfo.InvariantCulture);
+        var radS = radiusDeg.ToString("F6", CultureInfo.InvariantCulture);
+        var magS = magFloor.ToString("F2", CultureInfo.InvariantCulture);
         string adql = $"""
             SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp,
                    ruwe, phot_g_mean_flux_over_error, phot_variable_flag,
@@ -1326,53 +1710,16 @@ public static class GaiaCompService
             FROM gaiadr3.gaia_source
             WHERE CONTAINS(
                 POINT('ICRS', ra, dec),
-                CIRCLE('ICRS', {ra:F6}, {dec:F6}, {radiusDeg:F6})
+                CIRCLE('ICRS', {raS}, {decS}, {radS})
             ) = 1
-            AND phot_g_mean_mag < {magFloor:F2}
+            AND phot_g_mean_mag < {magS}
             ORDER BY phot_g_mean_mag ASC
             """;
 
-        string? csv = null;
-        Exception? lastEx = null;
-
-        for (int i = 0; i < TapEndpoints.Length; i++)
-        {
-            var endpoint = TapEndpoints[i];
-            if (i > 0)
-                progress?.Report($"⟳  Gaia mirror {i} timed out — trying mirror {i + 1}…");
-
-            try
-            {
-                using var form = new FormUrlEncodedContent(new Dictionary<string, string>
-                {
-                    ["REQUEST"] = "doQuery",
-                    ["LANG"]    = "ADQL",
-                    ["FORMAT"]  = "csv",
-                    ["MAXREC"]  = "2000",
-                    ["QUERY"]   = adql,
-                });
-                using var resp = await Http.PostAsync(endpoint, form, ct);
-                resp.EnsureSuccessStatusCode();
-                var body = await resp.Content.ReadAsStringAsync(ct);
-
-                if (!string.IsNullOrWhiteSpace(body) &&
-                    body.TrimStart().StartsWith("source_id", StringComparison.OrdinalIgnoreCase))
-                {
-                    csv = body;
-                    break;
-                }
-                SessionLogService.Write($"[GaiaComp] TAP {endpoint}: unexpected response, trying next mirror");
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex)
-            {
-                lastEx = ex;
-                SessionLogService.Write($"[GaiaComp] TAP {endpoint} failed: {ex.Message}");
-            }
-        }
-
-        if (csv is null)
-            throw lastEx ?? new InvalidOperationException("All Gaia TAP mirrors failed");
+        // GaiaTapService: waits and retries on 429/503 (archive busy), tries each Gaia server,
+        // and reuses a saved copy of this field when one exists (DR3 never changes).
+        string csv = await GaiaTapService.QueryConeAsync(ra, dec, radiusDeg, magFloor, maxRec, adql,
+            radiusDeg < 0.02 ? "target-local cone" : "field", ct, progress);
 
         return ParseGaiaCsv(csv);
     }
@@ -1406,37 +1753,14 @@ public static class GaiaCompService
             """;
 
         string? csv = null;
-        foreach (var endpoint in TapEndpoints)
+        try
         {
-            try
-            {
-                using var form = new FormUrlEncodedContent(new Dictionary<string, string>
-                {
-                    ["REQUEST"] = "doQuery",
-                    ["LANG"]    = "ADQL",
-                    ["FORMAT"]  = "csv",
-                    ["MAXREC"]  = (sourceIds.Count + 10).ToString(),
-                    ["QUERY"]   = adql,
-                });
-                using var resp = await Http.PostAsync(endpoint, form, ct);
-                if (!resp.IsSuccessStatusCode)
-                {
-                    SessionLogService.Write($"[GaiaComp] GSPC {endpoint}: HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
-                    continue;
-                }
-                var body = await resp.Content.ReadAsStringAsync(ct);
-                if (!string.IsNullOrWhiteSpace(body) &&
-                    body.TrimStart().StartsWith("source_id", StringComparison.OrdinalIgnoreCase))
-                {
-                    csv = body;
-                    break;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex)
-            {
-                SessionLogService.Write($"[GaiaComp] GSPC {endpoint} failed: {ex.Message}");
-            }
+            csv = await GaiaTapService.QueryAsync(adql, sourceIds.Count + 10, "GSPC magnitudes", ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            SessionLogService.Write($"[GaiaComp] GSPC failed: {ex.Message}");
         }
 
         if (csv is null) return result;
@@ -1492,13 +1816,16 @@ public static class GaiaCompService
         // their e_*'mag error columns) — not g_mag/r_mag/i_mag, which VizieR rejects with a
         // 400 "unresolved identifiers" error on every query regardless of filter, since all
         // six magnitude columns are always requested up front.
+        var raS  = ra.ToString("F6", CultureInfo.InvariantCulture);
+        var decS = dec.ToString("F6", CultureInfo.InvariantCulture);
+        var radS = radiusDeg.ToString("F6", CultureInfo.InvariantCulture);
         string adql = $"""
             SELECT RAJ2000, DEJ2000, Bmag, e_Bmag, Vmag, e_Vmag,
                    "g'mag", "e_g'mag", "r'mag", "e_r'mag", "i'mag", "e_i'mag"
             FROM "II/336/apass9"
             WHERE CONTAINS(
                 POINT('ICRS', RAJ2000, DEJ2000),
-                CIRCLE('ICRS', {ra:F6}, {dec:F6}, {radiusDeg:F6})
+                CIRCLE('ICRS', {raS}, {decS}, {radS})
             ) = 1
             """;
 
@@ -1541,10 +1868,61 @@ public static class GaiaCompService
             }
         }
 
+        csv ??= await QueryApassAsuAsync(raS, decS, radS, ct);
+
         if (csv is null)
             return ([], "APASS query failed on all VizieR mirrors", true);
 
         return ParseApassCsv(csv, colPair.MagCol, colPair.ErrCol);
+    }
+
+    /// <summary>APASS DR9 cone search through VizieR's ASU interface (the CfA mirror), used when
+    /// every TAP endpoint fails. ASU's "csv" output is semicolon-separated, with '#' comment lines
+    /// and a units line and a dashes line after the header; this converts it to the same
+    /// comma-separated form the TAP path returns, so ParseApassCsv handles both.</summary>
+    private static async Task<string?> QueryApassAsuAsync(string raS, string decS, string radS, CancellationToken ct)
+    {
+        string cols = string.Join("", new[] { "RAJ2000", "DEJ2000", "Bmag", "e_Bmag", "Vmag", "e_Vmag",
+                                              "g'mag", "e_g'mag", "r'mag", "e_r'mag", "i'mag", "e_i'mag" }
+                                      .Select(c => "&-out=" + Uri.EscapeDataString(c)));
+        string url = $"{VizierAsuFallback}?-source=II/336/apass9&-c={raS}%20{decS}&-c.rd={radS}{cols}&-out.max=2000&-mime=csv";
+        try
+        {
+            // The CfA VizieR CGI answers HTTP 500 to a request with no User-Agent (verified
+            // 2026-11-26), and the shared HttpClient sends none, so this request carries one.
+            string body = "";
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.UserAgent.ParseAdd("VariLab");
+                using var resp = await Http.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode) { body = await resp.Content.ReadAsStringAsync(ct); break; }
+                SessionLogService.Write($"[GaiaComp] APASS {VizierAsuFallback}: HTTP {(int)resp.StatusCode} {resp.ReasonPhrase} (attempt {attempt}/2)");
+                if (attempt == 2) return null;
+                await Task.Delay(2000, ct);
+            }
+            var lines = body.Split('\n').Select(l => l.TrimEnd('\r'))
+                            .Where(l => l.Trim().Length > 0 && !l.StartsWith('#')).ToList();
+            int h = lines.FindIndex(l => l.Contains("RAJ2000"));
+            if (h < 0)
+            {
+                SessionLogService.Write($"[GaiaComp] APASS {VizierAsuFallback}: unexpected response");
+                return null;
+            }
+            var sb = new StringBuilder();
+            sb.Append(lines[h].Replace(';', ',')).Append('\n');
+            // skip the units line and the "----" line under the header
+            foreach (var l in lines.Skip(h + 1).Where(l => !l.StartsWith("deg") && !l.TrimStart().StartsWith("---")))
+                sb.Append(string.Join(",", l.Split(';').Select(v => v.Trim()))).Append('\n');
+            SessionLogService.Write($"[GaiaComp] APASS via {VizierAsuFallback} (TAP mirrors unavailable)");
+            return sb.ToString();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            SessionLogService.Write($"[GaiaComp] APASS {VizierAsuFallback} failed: {ex.Message}");
+            return null;
+        }
     }
 
     // ── APASS CSV parser ──────────────────────────────────────────────────────
@@ -1603,15 +1981,17 @@ public static class GaiaCompService
         // Same AAVSO subdomain move as QueryVsxAsync above — www.aavso.org/apps/vsp/... now
         // redirects through a Cloudflare bot-challenge; apps.aavso.org/vsp/... (no "/apps"
         // prefix on this host) is the working replacement, confirmed live 2026-09-06.
-        string url = $"https://apps.aavso.org/vsp/api/chart/?ra={targetRa:F6}&dec={targetDec:F6}" +
-                     $"&fov={fov:F1}&maglimit={magLimit:F1}&format=json";
+        var raS  = targetRa.ToString("F6", CultureInfo.InvariantCulture);
+        var decS = targetDec.ToString("F6", CultureInfo.InvariantCulture);
+        var fovS = fov.ToString("F1", CultureInfo.InvariantCulture);
+        var magS = magLimit.ToString("F1", CultureInfo.InvariantCulture);
+        string url = $"https://apps.aavso.org/vsp/api/chart/?ra={raS}&dec={decS}" +
+                     $"&fov={fovS}&maglimit={magS}&format=json";
 
         string json;
         try
         {
-            using var resp = await Http.GetAsync(url, ct);
-            resp.EnsureSuccessStatusCode();
-            json = await resp.Content.ReadAsStringAsync(ct);
+            json = await GetStringWithRetryAsync(url, ct);   // retries transient 5xx/timeouts
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -1660,6 +2040,9 @@ public static class GaiaCompService
                 if (mag is null) continue;
 
                 string? auid = star.TryGetProperty("auid", out var aEl) ? aEl.GetString() : null;
+                string? chartLabel = star.TryGetProperty("label", out var lEl)
+                    ? (lEl.ValueKind == JsonValueKind.String ? lEl.GetString() : lEl.GetRawText())
+                    : null;
 
                 vspStars.Add(new GaiaCandidate
                 {
@@ -1667,6 +2050,7 @@ public static class GaiaCompService
                     Ra               = sRa,
                     Dec              = sDec,
                     Auid             = auid,
+                    VspLabel         = string.IsNullOrWhiteSpace(chartLabel) ? null : chartLabel,
                     VspMag           = mag,
                     SeparationArcsec = sep,
                 });
@@ -1698,13 +2082,15 @@ public static class GaiaCompService
         // through a Cloudflare bot-challenge no plain HTTP client can pass (confirmed live,
         // 2026-09-06 — every call here was silently failing). Same fix TargetResolverService's
         // own VSX lookup already got on 2026-09-04.
+        var raS  = ra.ToString("F6", CultureInfo.InvariantCulture);
+        var decS = dec.ToString("F6", CultureInfo.InvariantCulture);
+        var radS = radiusDeg.ToString("F6", CultureInfo.InvariantCulture);
+        var magS = magLimit.ToString("F1", CultureInfo.InvariantCulture);
         string url = "https://vsx.aavso.org/index.php?view=api.list" +
-                     $"&ra={ra:F6}&dec={dec:F6}&radius={radiusDeg:F6}" +
-                     $"&tomag={magLimit:F1}&format=json";
+                     $"&ra={raS}&dec={decS}&radius={radS}" +
+                     $"&tomag={magS}&format=json";
 
-        using var resp = await Http.GetAsync(url, ct);
-        resp.EnsureSuccessStatusCode();
-        var json = await resp.Content.ReadAsStringAsync(ct);
+        var json = await GetStringWithRetryAsync(url, ct);   // retries transient 5xx/timeouts
 
         var result = new List<(double Ra, double Dec, string Name)>();
         using var doc = JsonDocument.Parse(json);
@@ -1797,7 +2183,7 @@ public static class GaiaCompService
             }
 
             // Priority 4: Hardcoded G→V polynomial (Evans et al. 2018) — true last resort,
-            // applied regardless of filter, so labelled "G→V" so the user knows when it's used.
+            // applied regardless of filter, so labeled "G→V" so the user knows when it's used.
             if (c.GMag.HasValue && c.BpRp.HasValue)
             {
                 double x      = c.BpRp.Value;
@@ -1896,6 +2282,101 @@ public static class GaiaCompService
         return (ra + dra, dec + ddec);
     }
 
+    /// <summary>
+    /// The Gaia source that is the target: nearest to (ra, dec) once each source is carried by its
+    /// own proper motion from Gaia's epoch (2016.0) to <paramref name="epoch"/>, the epoch the
+    /// target position is for (2000.0 for a catalog position, the frames' date for a position
+    /// picked on an image or already corrected). Null if none lies within 30".
+    /// Comparing at Gaia's own epoch instead lets a faint background star beat a high-PM target:
+    /// HD 189733 (pmDec −250 mas/yr) sits 4.03" from its J2000 VSX position at 2016, and a
+    /// G=19.18 star at 3.62" was taken as the target — wrong G, no BP-RP, a 17-22 mag window that
+    /// emptied the Gaia comp pool, and the real star flagged as a "neighbor 11.7 mag brighter".
+    /// </summary>
+    private static GaiaCandidate? MatchTarget(List<GaiaCandidate> table, double ra, double dec, double epoch)
+    {
+        double Sep(GaiaCandidate s)
+        {
+            var (r, d) = ApplyPm(s.Ra, s.Dec, s.PmRa, s.PmDec, s.RefEpoch ?? 2016.0, epoch);
+            return SepArcsec(ra, dec, r, d);
+        }
+        var best = table.Where(s => s.GMag.HasValue).OrderBy(Sep).FirstOrDefault();
+        return best is not null && Sep(best) < 30.0 ? best : null;
+    }
+
+    /// <summary>
+    /// Chooses which "alternate comps" the Field Viewer marks when there are more than
+    /// <paramref name="max"/>. Taking the nearest to the target (the first version) put all of
+    /// them in a cluster's core, where nearly every star fails the neighbor check and none is a
+    /// usable comp. Instead: drop stars within 30" of the target (never comps), rank the rest by
+    /// how usable they are (passed every check > a catalog-quality reason > crowded or variable),
+    /// and take them round-robin across a 4×4 grid of the frame so the picks spread over the field.
+    /// </summary>
+    private static List<FieldStarInfo> PickAltComps(List<FieldStarInfo> all, int naxis1, int naxis2, int max)
+    {
+        var pool = all.Where(f => f.SepArcsec >= 30.0).ToList();
+        if (pool.Count <= max) return pool.OrderBy(f => f.SepArcsec).ToList();
+
+        static int Tier(FieldStarInfo f) =>
+            f.Reason.StartsWith("not needed") || f.Reason.StartsWith("too close to another comp") || f.Reason == "not chosen" ? 0
+            : f.Reason.StartsWith("RUWE") || f.Reason.StartsWith("Gaia photometry") || f.Reason.StartsWith("too close to the frame edge") ? 1
+            : 2;   // a neighbor too close, or variable
+        int w = Math.Max(1, naxis1), h = Math.Max(1, naxis2);
+        var cells = pool
+            .GroupBy(f => (Math.Clamp(f.X * 4 / w, 0, 3), Math.Clamp(f.Y * 4 / h, 0, 3)))
+            .Select(g => new Queue<FieldStarInfo>(g.OrderBy(Tier).ThenBy(f => f.GMag ?? 99)))
+            .ToList();
+        var picked = new List<FieldStarInfo>();
+        // Best tier first across all cells, then the next tier, so usable stars everywhere come
+        // before crowded ones anywhere.
+        for (int tier = 0; tier <= 2 && picked.Count < max; tier++)
+        {
+            bool any = true;
+            while (any && picked.Count < max)
+            {
+                any = false;
+                foreach (var q in cells)
+                {
+                    if (picked.Count >= max) break;
+                    if (q.Count > 0 && Tier(q.Peek()) == tier) { picked.Add(q.Dequeue()); any = true; }
+                }
+            }
+        }
+        return picked;
+    }
+
+    /// <summary>Result of <see cref="CorrectTargetPositionAsync"/>.</summary>
+    public sealed record TargetPositionCorrection(double Ra, double Dec, double Epoch, double ShiftArcsec, double? GMag);
+
+    /// <summary>
+    /// Look Up support: moves a catalog target position (epoch <paramref name="fromEpoch"/>,
+    /// normally 2000.0) to <paramref name="toEpoch"/> (the frames' date) using the proper motion
+    /// of the target's own Gaia DR3 match — the same match and correction Comp Stars applies.
+    /// Returns null if Gaia didn't answer or no match lies within 30"; the shift is 0 when the
+    /// match has no proper motion.
+    /// </summary>
+    public static async Task<TargetPositionCorrection?> CorrectTargetPositionAsync(
+        double ra, double dec, double fromEpoch, double toEpoch, CancellationToken ct = default)
+    {
+        var local = await QueryGaiaAsync(ra, dec, TargetLocalRadiusArcsec / 3600.0,
+                                         TargetLocalMagFloor, null, ct, maxRec: 5000);
+        if (local is null || local.Count == 0) return null;
+        var m = MatchTarget(local, ra, dec, fromEpoch);
+        if (m is null) return null;
+        var (r, d) = ApplyPm(ra, dec, m.PmRa, m.PmDec, fromEpoch, toEpoch);
+        return new TargetPositionCorrection(r, d, toEpoch, SepArcsec(ra, dec, r, d), m.GMag);
+    }
+
+    /// <summary>The observation epoch (decimal year) from a FITS file's DATE-OBS, or null.</summary>
+    public static double? ObsEpochFromFits(string fitsPath)
+    {
+        try
+        {
+            var dateObs = FitsHeaderService.Read(fitsPath).Get("DATE-OBS");
+            return string.IsNullOrEmpty(dateObs) ? null : DateObsToEpoch(dateObs);
+        }
+        catch { return null; }
+    }
+
     private static double DateObsToEpoch(string dateObs)
     {
         if (!DateTime.TryParse(dateObs, null,
@@ -1971,7 +2452,9 @@ public static class GaiaCompService
     private static int ParseI(List<string> cols, int idx)
     {
         var s = GetS(cols, idx);
-        return int.TryParse(s, out var i) ? i : 0;
+        if (int.TryParse(s, out var i)) return i;
+        // Boolean columns (duplicated_source) can come back as "true"/"false" rather than 1/0.
+        return s.Equals("true", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
     }
 
     // ── Verbose pipeline logger ───────────────────────────────────────────────

@@ -1,0 +1,73 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:VariLab.ViewModels"
+        xmlns:ctrl="using:VariLab.Views.Controls"
+        xmlns:dg="using:Avalonia.Controls"
+        x:Class="VariLab.Views.ApertureSweepWindow"
+        x:DataType="vm:ApertureSweepViewModel"
+        Title="Aperture Sweep"
+        Width="1250" Height="860" MinWidth="760" MinHeight="560"
+        WindowStartupLocation="CenterOwner">
+
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20" Spacing="12">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Aperture Sweep" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Aperture Sweep" HelpText="Runs Aperture photometry on the same frames at several aperture sizes (multiples of the reference FWHM) and compares how the target and the comparison stars respond.&#10;&#10;Drift: the straight-line trend over the run (+ = fainter). Scat: scatter about that trend. Pt-pt: frame-to-frame noise, unaffected by slow trends. Comp columns: each comp measured against the others (median and worst).&#10;&#10;Reading it: the comps are constant stars, so if their drift and scatter change with size, that is a measurement effect (seeing, focus, light lost outside the aperture). A good size is where the comps' scatter is lowest and their drift has leveled off. VariLab doesn't pick for you: choosing the size that makes the target flattest could also flatten real variability.&#10;&#10;Select a row and Use Selected Size to set it on the Photometry tab (the window closes). Save CSV writes the table."/>
+            </StackPanel>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="Runs Aperture photometry on the same frames at several aperture sizes (multiples of the reference FWHM) and shows how the target AND the comparison stars respond. If the comparison stars' drift changes with aperture size as much as the target's does, the change is a measurement effect (seeing, focus, dew, defocus), not the star. VariLab does not pick a size for you: choosing the size that makes the target look flattest would also flatten genuine variability."/>
+            <TextBlock Classes="hint" TextWrapping="Wrap" Text="{Binding AnnulusNote}"/>
+
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="Multipliers (x FWHM):" VerticalAlignment="Center"/>
+                <TextBox Text="{Binding MultipliersText}" Width="260" IsEnabled="{Binding !IsRunning}"/>
+                <Button Classes="primary" Content="Run Sweep" Command="{Binding RunSweepCommand}" IsEnabled="{Binding !IsRunning}"/>
+                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsEnabled="{Binding IsRunning}"/>
+                <TextBlock Classes="hint" Text="{Binding ElapsedText, StringFormat='Elapsed: {0}'}" VerticalAlignment="Center"
+                           IsVisible="{Binding ElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+            <TextBlock Classes="hint" Text="{Binding Status}" TextWrapping="Wrap"/>
+
+            <dg:DataGrid FontSize="14" ItemsSource="{Binding Rows}" SelectedItem="{Binding SelectedRow}" AutoGenerateColumns="False"
+                         IsReadOnly="True" Height="260" IsVisible="{Binding HasResults}">
+                <dg:DataGrid.Columns>
+                    <dg:DataGridTextColumn Header="Size"            Binding="{Binding Sizing, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Ap px"     Binding="{Binding Aperture, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Annulus px"      Binding="{Binding Annulus, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Frames"          Binding="{Binding Frames, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Target drift"    Binding="{Binding TargetDrift, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Target scat"  Binding="{Binding TargetLinResid, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Target pt-pt" Binding="{Binding TargetP2P, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Target level (vs 1.0×)" Binding="{Binding TargetLevel, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Comp |drift| med" Binding="{Binding CompsDrift, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Comp |drift| max"    Binding="{Binding CompsMaxDrift, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="Comp scat med" Binding="{Binding CompsLinResid, Mode=OneWay}"/>
+                    <dg:DataGridTextColumn Header="N comps"      Binding="{Binding CompsUsed, Mode=OneWay}"/>
+                </dg:DataGrid.Columns>
+            </dg:DataGrid>
+            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasResults}"
+                       Text="Drift = linear trend over the run (mag; sign shown for the target, + = fainter). Scat = RMS scatter about that trend. Pt-pt = short-timescale noise, unaffected by slow trends. Comp columns = each comparison star measured against the sum of the other comps (median and worst over the comps)."/>
+
+            <Grid ColumnDefinitions="*,16,*" IsVisible="{Binding HasResults}">
+                <ctrl:ScatterPlotControl Grid.Column="0" Height="230"
+                                         Points="{Binding TargetDriftPoints}" DrawLine="True"
+                                         OverlayPoints="{Binding CompDriftPoints}" OverlayColor="#d08770"
+                                         Title="|Drift| vs aperture (blue = target, orange = comps median)"
+                                         XLabel="Aperture radius (px)" YLabel="|Drift| (mag)"/>
+                <ctrl:ScatterPlotControl Grid.Column="2" Height="230"
+                                         Points="{Binding TargetScatterPoints}" DrawLine="True"
+                                         OverlayPoints="{Binding CompScatterPoints}" OverlayColor="#d08770"
+                                         Title="Scatter vs aperture (blue = target, orange = comps median)"
+                                         XLabel="Aperture radius (px)" YLabel="Scatter (mag)"/>
+            </Grid>
+
+            <StackPanel Orientation="Horizontal" Spacing="10" IsVisible="{Binding HasResults}">
+                <Button Classes="toolbar" Content="Save CSV" Command="{Binding SaveCsvCommand}"/>
+                <Button Classes="toolbar" Content="Use Selected Size" Command="{Binding ApplySelectedCommand}"
+                        IsEnabled="{Binding CanApply}"
+                        ToolTip.Tip="Sets the Photometry tab's aperture size to the selected row (Manual, or back to Auto). Re-run Photometry to apply it."/>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

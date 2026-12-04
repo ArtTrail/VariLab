@@ -11,10 +11,16 @@
   <ItemGroup>
     <Folder Include="Models\" />
     <AvaloniaResource Include="Assets\**" />
+    <AvaloniaResource Include="Docs\images\**" />
     <!-- The PSF-fit engine (Python/Photutils) ships alongside the app, not as a compiled
          asset — copied to the output directory so PsfEngineRuntimeService can find it next
          to the .exe at runtime, the same way TransitLab locates its own bundled resources. -->
     <None Include="PsfEngine\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- PDF User Guide (Help → Save User Guide as PDF), built from USER_GUIDE.md by
+         tools/build_userguide_pdf.py. -->
+    <None Include="Docs\VariLab_User_Guide.pdf" CopyToOutputDirectory="PreserveNewest" />
+    <!-- MIT license text, installed next to the app (the PDF guide's cover points to it). -->
+    <None Include="LICENSE" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

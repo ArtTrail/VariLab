@@ -53,9 +53,24 @@ Job JSON schema:
 Usage: python psf_engine.py job.json
 """
 
+import copy
 import json
 import os
 import sys
+
+# Issue #59: pin every BLAS / OpenMP thread pool to a single thread BEFORE numpy (or anything
+# that imports it) loads. On a many-core box each numpy/OpenBLAS import otherwise spins up one
+# thread per core; multiplied by N worker processes that is N×cores threads, and every thread
+# reserves a stack/arena — which exhausted system *commit* memory and OOM-killed runs on the
+# 24-core machine (see #59/#60). Real parallelism here comes from worker PROCESSES
+# (ProcessPoolExecutor below), not BLAS threads, so one thread per process is correct and costs
+# no throughput. setdefault() so an explicit value from the caller (PhotometryService sets these
+# too) still wins. On Windows 'spawn' each worker re-imports this module, so this also runs in
+# every worker before its own numpy import.
+for _thr_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_thr_var, "1")
+
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -96,11 +111,43 @@ def _patched_overlap_slices(large_array_shape, small_array_shape, position, mode
 
 _pu_cutouts.overlap_slices = _patched_overlap_slices
 
+# Each photutils module binds its own name for overlap_slices ("from astropy.nddata import
+# overlap_slices"), so patching only cutouts left the others exposed. Issue #76's aperture
+# correction hit exactly that: make_residual_image -> photutils.datasets.images.make_model_image
+# raised the same "truth value of an array is ambiguous" whenever a fitted source sat right on
+# the crop edge, and the target's correction was silently lost for that frame (~55 frames per
+# 447-frame NGC 5139 run; reproduced on M15 frame 11). Patch every module-level binding.
+import importlib as _importlib
+
+for _modname in ("photutils.datasets.images", "photutils.psf._components",
+                 "photutils.psf.epsf_builder", "photutils.psf.epsf_stars",
+                 "photutils.centroids.core"):
+    try:
+        _m = _importlib.import_module(_modname)
+        if getattr(_m, "overlap_slices", None) is _orig_overlap_slices:
+            _m.overlap_slices = _patched_overlap_slices
+    except Exception:
+        pass   # module absent/renamed in this photutils version: nothing to patch
+
 
 def log(msg):
     # Plain, line-buffered stdout — matches the "Frame i/N: filename" style the C# side
     # (IProgress<string>) already expects from other engines (see TransitLab/EXOTIC).
     print(msg, flush=True)
+
+
+def _centroid_cols(tbl):
+    """Return (x, y) centroid columns from a photutils source/star table.
+
+    photutils 3.0 renamed the DAOStarFinder result columns 'xcentroid'/'ycentroid' ->
+    'x_centroid'/'y_centroid' and deprecated the old names (removed in 4.0) — issue #57.
+    photutils >=3.0 reports the new names in .colnames (accessing the old names warns); pre-3.0
+    reports the old names. Pick whichever the table actually exposes so no deprecated column is
+    touched on 3.0+ while an older photutils still works.
+    """
+    xcol = "x_centroid" if "x_centroid" in tbl.colnames else "xcentroid"
+    ycol = "y_centroid" if "y_centroid" in tbl.colnames else "ycentroid"
+    return tbl[xcol], tbl[ycol]
 
 
 def load_job(path):
@@ -112,6 +159,8 @@ def load_job(path):
     job.setdefault("neighbor_search_radius_arcsec", 15.0)
     job.setdefault("max_qfit", 3.0)
     job.setdefault("saturation_adu", 60000.0)
+    job.setdefault("epsf_rebuild_interval", 0)   # 0 = single static ePSF; >0 = rebuild every N frames
+    job.setdefault("max_parallel_workers", 0)    # 0 = use the built-in default (see main())
     return job
 
 
@@ -131,7 +180,54 @@ def is_saturated(image, cx, cy, saturation_adu, radius=3):
     return bool(np.max(image[y0:y1, x0:x1]) >= saturation_adu)
 
 
-def find_target_neighbors(target_ra, target_dec, radius_arcsec, max_delta_mag=3.5):
+def _find_target_neighbors_impl(target_ra, target_dec, radius_arcsec, max_delta_mag):
+    """The actual Gaia cone search — see find_target_neighbors() for the docstring. Kept as a
+    separate function so find_target_neighbors() can run it under a hard wall-clock timeout."""
+    from astroquery.gaia import Gaia
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    coord = SkyCoord(ra=target_ra, dec=target_dec, unit="deg")
+    radius = radius_arcsec * u.arcsec
+    job = Gaia.cone_search_async(coord, radius=radius)
+    results = job.get_results()
+    if results is None or len(results) == 0:
+        return []
+
+    target_gmag = None
+    candidates = []
+    for row in results:
+        ra, dec = float(row["ra"]), float(row["dec"])
+        gmag = float(row["phot_g_mean_mag"]) if row["phot_g_mean_mag"] is not None else None
+        sep_arcsec = coord.separation(SkyCoord(ra=ra, dec=dec, unit="deg")).arcsec
+        if sep_arcsec < 1.5:
+            target_gmag = gmag  # the target's own Gaia match
+            continue
+        candidates.append((ra, dec, sep_arcsec, gmag))
+
+    if target_gmag is None:
+        log("Gaia neighbor lookup: couldn't identify the target's own match to use as a "
+            "brightness reference — skipping magnitude filtering, keeping none to be safe.")
+        return []
+
+    neighbors = [(ra, dec, sep, gmag) for ra, dec, sep, gmag in candidates
+                 if gmag is not None and gmag <= target_gmag + max_delta_mag]
+    # #78 follow-up: same cap as GaiaCompService (MaxTargetNeighbors) — keep the stars that spill
+    # the most light onto the target (relative brightness / distance^2), since fit time grows
+    # steeply with the count in cluster cores (NGC 5139 V1668, 42 neighbors: ~3.4 min/frame).
+    if len(neighbors) > MAX_TARGET_NEIGHBORS:
+        neighbors.sort(key=lambda n: -(10 ** (-0.4 * (n[3] - target_gmag)) / max(n[2], 1.0) ** 2))
+        neighbors = neighbors[:MAX_TARGET_NEIGHBORS]
+    neighbors.sort(key=lambda n: n[2])
+    return [(ra, dec) for ra, dec, _sep, _g in neighbors]
+
+
+MAX_TARGET_NEIGHBORS = 12   # keep in step with GaiaCompService.MaxTargetNeighbors
+
+
+def find_target_neighbors(target_ra, target_dec, radius_arcsec, max_delta_mag=2.0, timeout_sec=20):
+    # max_delta_mag 2.0 (was 3.5) matches GaiaCompService's list, issue #78: seeding faint close
+    # stars into the fit stole the target's light (M15 V0821 PSF-Aperture -0.05 -> -0.40).
     """One-time Gaia cone search around the TARGET's own position — a real, known close
     companion (confirmed on V1786 Cen: 4.4" away, 2.2 mag brighter) needs to be seeded into
     every frame's fit explicitly, since relying on the residual-finder to rediscover it
@@ -148,47 +244,38 @@ def find_target_neighbors(target_ra, target_dec, radius_arcsec, max_delta_mag=3.
     passes) while dropping the noise.
 
     Returns a list of (ra, dec) tuples, brightest-first. Best effort: returns an empty list
-    (not an error) if the query fails, since a missing network connection shouldn't block an
-    otherwise-working run.
-    """
-    try:
-        from astroquery.gaia import Gaia
-        from astropy.coordinates import SkyCoord
-        import astropy.units as u
+    (not an error) on ANY failure — network error, or (critically) the query taking too long.
 
-        coord = SkyCoord(ra=target_ra, dec=target_dec, unit="deg")
-        radius = radius_arcsec * u.arcsec
-        job = Gaia.cone_search_async(coord, radius=radius)
-        results = job.get_results()
-        if results is None or len(results) == 0:
-            return []
+    Hard wall-clock timeout: the astroquery Gaia TAP call has no reliable internal timeout, so
+    when ESA's server hangs it can block for many minutes (observed: a run stalled ~21 min on a
+    single frozen cone search, engine at 0% CPU). Before the macOS SSL cert fix this call failed
+    instantly and cost nothing; once it actually ran, a hung server could stall the WHOLE PSF Fit
+    at its very first step. It now runs in a daemon thread that we join for at most timeout_sec;
+    if it hasn't returned by then we abandon it (the thread dies with the process) and continue —
+    the target is simply fit as isolated, exactly as it was when this lookup used to fail fast."""
+    import threading
 
-        target_gmag = None
-        candidates = []
-        for row in results:
-            ra, dec = float(row["ra"]), float(row["dec"])
-            gmag = float(row["phot_g_mean_mag"]) if row["phot_g_mean_mag"] is not None else None
-            sep_arcsec = coord.separation(SkyCoord(ra=ra, dec=dec, unit="deg")).arcsec
-            if sep_arcsec < 1.5:
-                target_gmag = gmag  # the target's own Gaia match
-                continue
-            candidates.append((ra, dec, sep_arcsec, gmag))
+    box = {"result": []}
+    done = threading.Event()
 
-        if target_gmag is None:
-            log("Gaia neighbor lookup: couldn't identify the target's own match to use as a "
-                "brightness reference — skipping magnitude filtering, keeping none to be safe.")
-            return []
+    def _worker():
+        try:
+            box["result"] = _find_target_neighbors_impl(
+                target_ra, target_dec, radius_arcsec, max_delta_mag)
+        except Exception as ex:
+            log(f"Gaia neighbor lookup failed (continuing without it): {ex}")
+        finally:
+            done.set()
 
-        neighbors = [(ra, dec, sep) for ra, dec, sep, gmag in candidates
-                     if gmag is not None and gmag <= target_gmag + max_delta_mag]
-        neighbors.sort(key=lambda n: n[2])
-        return [(ra, dec) for ra, dec, _sep in neighbors]
-    except Exception as ex:
-        log(f"Gaia neighbor lookup failed (continuing without it): {ex}")
+    threading.Thread(target=_worker, daemon=True).start()
+    if not done.wait(timeout_sec):
+        log(f"Gaia neighbor lookup exceeded {timeout_sec}s (ESA server slow/unreachable) — "
+            f"continuing without it; target will be fit as an isolated star.")
         return []
+    return box["result"]
 
 
-def list_fits(input_dir):
+def list_fits(input_dir, exclude=None):
     """Only real science frames — confirmed on real data that a calibration directory can
     have master bias/dark/flat frames sitting right next to the light frames (same folder,
     same .fits extension, no naming convention to reliably distinguish them by filename
@@ -199,6 +286,12 @@ def list_fits(input_dir):
     of the target."""
     exts = (".fits", ".fit", ".fts")
     candidates = sorted(p for p in Path(input_dir).iterdir() if p.suffix.lower() in exts)
+    # Issue #64 — frames the user excluded in VariLab's Field Viewer (names, case-insensitive).
+    excluded = {str(n).lower() for n in (exclude or [])}
+    if excluded:
+        kept = [p for p in candidates if p.name.lower() not in excluded]
+        log(f"Skipping {len(candidates) - len(kept)} frame(s) excluded in the Field Viewer")
+        candidates = kept
 
     files = []
     for p in candidates:
@@ -278,7 +371,8 @@ def build_epsf(data, mean, std, exclude_xy, isolation_px, size=25, saturation_ad
     if sources is None or len(sources) < 5:
         return None, None
 
-    xy = np.column_stack([sources["xcentroid"], sources["ycentroid"]])
+    _sx, _sy = _centroid_cols(sources)
+    xy = np.column_stack([_sx, _sy])
 
     # Isolation filter: drop any detection with another detection, or a target/comp
     # position, closer than isolation_px — these are exactly the stars we do NOT trust
@@ -319,8 +413,9 @@ def build_epsf(data, mean, std, exclude_xy, isolation_px, size=25, saturation_ad
         return None, None
 
     nddata_tbl = Table()
-    nddata_tbl["x"] = stars_tbl["xcentroid"]
-    nddata_tbl["y"] = stars_tbl["ycentroid"]
+    _stx, _sty = _centroid_cols(stars_tbl)
+    nddata_tbl["x"] = _stx
+    nddata_tbl["y"] = _sty
 
     from astropy.nddata import NDData
 
@@ -329,8 +424,23 @@ def build_epsf(data, mean, std, exclude_xy, isolation_px, size=25, saturation_ad
     if len(stars) < 5:
         return None, None
 
-    builder = EPSFBuilder(oversampling=2, maxiters=8, progress_bar=False)
-    epsf, _ = builder(stars)
+    # Issue #75: oversample only when the stars are actually undersampled. isolation_px is
+    # 4x the FWHM estimate, so isolation_px < 16 means FWHM < ~4px. On well-sampled stars
+    # (M15 data, ~8-9px FWHM by this estimator) a 2x-oversampled model built from ~40 stars
+    # came out lumpy, so the fit couldn't settle on one position. Fits started 0.2-0.4px apart
+    # landed 1-3.6px apart, and a single frame's flux moved by up to 0.43 mag. Built at 1x, the
+    # same fits converged to within 0.01px on most frames and agreed to a few hundredths of a mag.
+    oversampling = 2 if isolation_px < 16.0 else 1
+    builder = EPSFBuilder(oversampling=oversampling, maxiters=8, progress_bar=False)
+    try:
+        epsf, _ = builder(stars)
+    except ValueError as e:
+        # Sparse/faint fields (few isolated, unsaturated calibration stars) can leave gaps
+        # in the oversampled model grid that no star's cutout covers — photutils then hits
+        # a NaN cell and raises here instead of failing gracefully. Treat it the same as
+        # "too few usable stars" rather than letting it crash the whole engine.
+        print(f"ePSF build failed ({len(stars)} calibration stars): {e}", file=sys.stderr)
+        return None, None
     return epsf, len(stars)
 
 
@@ -340,6 +450,83 @@ def crop_local(data, cx, cy, pad):
     y0 = int(max(0, cy - pad))
     y1 = int(min(data.shape[0] - 1, cy + pad))
     return data[y0:y1 + 1, x0:x1 + 1], (x0, y0)
+
+
+def _star_fwhm_px(data, x, y, box, saturation_adu):
+    """2nd-moment FWHM of ONE star with its own local background; None if unusable
+    (off-frame, saturated, no signal, or an implausible width)."""
+    r = box // 2
+    ix, iy = int(round(x)), int(round(y))
+    rb = max(60, 3 * r)
+    if ix - rb < 0 or iy - rb < 0 or ix + rb >= data.shape[1] or iy + rb >= data.shape[0]:
+        return None
+    if np.nanmax(data[iy - r:iy + r + 1, ix - r:ix + r + 1]) >= saturation_adu:
+        return None
+    _, med, std = sigma_clipped_stats(data[iy - rb:iy + rb + 1, ix - rb:ix + rb + 1], sigma=3.0)
+    f = estimate_fwhm_px(data, med, std, [(x, y)], box=box)
+    # estimate_fwhm_px returns 4.0 as its "nothing usable" fallback — re-check validity here
+    cut = data[iy - r:iy + r + 1, ix - r:ix + r + 1].astype(float) - med
+    if (cut[cut > 0]).sum() <= 0 or not (1.0 < f < box):
+        return None
+    return f
+
+
+def frame_anchor_and_fwhm(path, job, fallback_fwhm=None):
+    """Issue #75 — for ONE frame: the target's pixel position from that frame's own WCS, and a
+    robust FWHM = median over the target and every comp, each measured with its own local
+    background. Deliberately the SAME 15px second-moment estimator the engine was tuned on
+    (it under-reads broad PSFs, but isolation radius / ePSF size are calibrated to its scale —
+    a 'truer' wide-box or Gaussian FWHM, tried on M15 data, roughly doubled the value, starved
+    the ePSF of isolated stars and made results noisier). The median over ~11 stars is what
+    removes the single-star sensitivity. Returns (xy, fwhm, n_stars)."""
+    with fits.open(path) as hdul:
+        header = hdul[0].header
+        data = hdul[0].data.astype(float)
+    wcs = WCS(header)
+    target_xy = sky_to_pixel(wcs, job["target"]["ra"], job["target"]["dec"])
+    positions = [target_xy] + [sky_to_pixel(wcs, c["ra"], c["dec"]) for c in job["comps"]]
+    sat = job.get("saturation_adu", 60000.0)
+    vals = []
+    for x, y in positions:
+        f = _star_fwhm_px(data, x, y, 15, sat)
+        if f is not None:
+            vals.append(f)
+    if vals:
+        return target_xy, float(np.median(vals)), len(vals)
+    if fallback_fwhm is not None:
+        return target_xy, float(fallback_fwhm), 0
+    # last resort: the original target-only estimate
+    _, med, std = sigma_clipped_stats(
+        data[max(0, int(target_xy[1]) - 100):int(target_xy[1]) + 100,
+             max(0, int(target_xy[0]) - 100):int(target_xy[0]) + 100], sigma=3.0)
+    return target_xy, estimate_fwhm_px(data, med, std, [target_xy]), 1
+
+
+def fit_box_px(fwhm_px):
+    """Odd fitting-box width for a star of this (15px-moment) FWHM: ~2.5 FWHM radius, 7..41px.
+    Shared by the fit (fit_one_star) and the ePSF cutout size (epsf_size_px) so the two match."""
+    s = int(2 * np.ceil(2.5 * fwhm_px) + 1)
+    s = max(7, min(s, 41))
+    return s if s % 2 == 1 else s + 1
+
+
+def epsf_size_px(fwhm_px):
+    """ePSF cutout size: a fixed 25px (the 1.5.x value). Issue #75 had scaled it up to the
+    fitting box (up to 41px) and capped the fitting box at the model's extent. Re-tested on
+    the M15 11/20/2026 set (8 targets): the larger cutout pulls more neighbor light into the
+    model and lost frames / raised scatter on 7 of 8 (e.g. V0973 28 -> 80 frames measured,
+    V0816 scatter 121 -> 37 mmag, V0829 237 -> 63 mmag with the 25px cutout and no cap).
+    The ePSF oversampling change from #75 is kept. fwhm_px is unused but kept for callers."""
+    return 25
+
+
+def _epsf_extent_px(epsf):
+    """Width in image pixels covered by an ePSF model (its data is oversampled)."""
+    try:
+        os_ = np.atleast_1d(epsf.oversampling)
+        return int(epsf.data.shape[1] // int(os_[-1]))
+    except Exception:
+        return 41
 
 
 def build_shared_epsf(reference_path, anchor_xy_full, fwhm_guess_px, build_radius_px=800, saturation_adu=60000.0):
@@ -352,11 +539,25 @@ def build_shared_epsf(reference_path, anchor_xy_full, fwhm_guess_px, build_radiu
     sample (~40 stars from an 800px-radius region) fixed it."""
     with fits.open(reference_path) as hdul:
         data = hdul[0].data.astype(float)
-    crop, (x0, y0) = crop_local(data, anchor_xy_full[0], anchor_xy_full[1], build_radius_px)
-    mean, median, std = sigma_clipped_stats(crop, sigma=3.0)
-    isolation_px = 4.0 * fwhm_guess_px
-    epsf, n_stars = build_epsf(crop, median, std, [(anchor_xy_full[0] - x0, anchor_xy_full[1] - y0)],
-                                isolation_px, saturation_adu=saturation_adu)
+
+    # A sparse/faint field (fewer isolated, unsaturated calibration stars than the dense
+    # fields this radius was tuned on) can leave build_epsf() with too few stars to build a
+    # stable model. Widening the search radius before giving up recovers those fields
+    # instead of just failing — capped at 3x so this can't balloon into scanning the whole
+    # frame on a single bad field.
+    epsf, n_stars = None, None
+    for radius in (build_radius_px, build_radius_px * 2, build_radius_px * 3):
+        crop, (x0, y0) = crop_local(data, anchor_xy_full[0], anchor_xy_full[1], radius)
+        mean, median, std = sigma_clipped_stats(crop, sigma=3.0)
+        isolation_px = 4.0 * fwhm_guess_px
+        epsf, n_stars = build_epsf(crop, median, std, [(anchor_xy_full[0] - x0, anchor_xy_full[1] - y0)],
+                                    isolation_px, size=epsf_size_px(fwhm_guess_px),
+                                    saturation_adu=saturation_adu)
+        if epsf is not None:
+            break
+        print(f"ePSF build with radius={radius}px yielded too few usable stars — "
+              f"{'retrying with a wider radius' if radius < build_radius_px * 3 else 'giving up'}.",
+              file=sys.stderr)
     return epsf, n_stars
 
 
@@ -394,10 +595,9 @@ def fit_one_star(full_data, epsf, primary_xy_full, other_xy_full, fwhm_guess_px,
 
     mean, median, std = sigma_clipped_stats(crop, sigma=3.0)
     fwhm_px = estimate_fwhm_px(crop, median, std, [local_positions[0]])
-    fit_shape = int(2 * np.ceil(2.5 * fwhm_px) + 1)
-    fit_shape = max(7, min(fit_shape, 41))
-    if fit_shape % 2 == 0:
-        fit_shape += 1
+    fit_shape = fit_box_px(fwhm_px)
+    # The #75 cap (fit box never wider than the ePSF extent) is removed: with the 25px cutout it
+    # shrank the box on soft-seeing frames and, in the M15 re-test, cost frames and precision.
     # MAOPhot's own grouping formula (its HelpFile: "critical separation is computed as
     # FWHM/2 + Fitting Width/2 + Min Separation Bias") is more generous than our previous
     # flat 3xFWHM — its docs explicitly warn under-grouping "can lead to poor fits and
@@ -419,7 +619,9 @@ def fit_one_star(full_data, epsf, primary_xy_full, other_xy_full, fwhm_guess_px,
     # data. Scaling the annulus to the fitted FWHM (matching VariLab's own aperture-mode
     # annulus convention, PhotometryService.cs: 3-5x FWHM) keeps it clear of the star's
     # profile regardless of how wide that profile actually is on a given frame.
-    localbkg = LocalBackground(3.0 * fwhm_px, 5.0 * fwhm_px, MMMBackground())
+    # bkg_estimator passed by keyword — photutils 3.0 deprecated passing it positionally
+    # (issue #57); keyword form works on every version.
+    localbkg = LocalBackground(3.0 * fwhm_px, 5.0 * fwhm_px, bkg_estimator=MMMBackground())
     # A fitted position wandering more than a few FWHM from its WCS-projected starting
     # point is a fit gone wrong, not a legitimate refinement — confirmed on real data:
     # without this bound, fits occasionally diverged to nonsensical positions thousands
@@ -447,17 +649,24 @@ def fit_one_star(full_data, epsf, primary_xy_full, other_xy_full, fwhm_guess_px,
     # least-squares fitter — explicit now rather than implicit, but not SLSQP.
     # maxiters set explicitly rather than left at IterativePSFPhotometry's own default,
     # so a busier multi-neighbor group gets enough passes to actually converge.
-    photometry = IterativePSFPhotometry(
+    # photutils 3.0 renamed this keyword 'localbkg_estimator' -> 'local_bkg_estimator' and
+    # deprecated the old name (issue #57). Prefer the new name (no deprecation warning; works on
+    # 3.x and a future 4.x that drops the old name), and fall back to the old name so the engine
+    # still runs against a pre-3.0 photutils that only accepts it.
+    psf_kwargs = dict(
         psf_model=epsf,
         fit_shape=fit_shape,
         finder=residual_finder,
         grouper=grouper,
-        localbkg_estimator=localbkg,
         aperture_radius=fwhm_px,
         xy_bounds=xy_bound,
         maxiters=5,
         mode="new",
     )
+    try:
+        photometry = IterativePSFPhotometry(local_bkg_estimator=localbkg, **psf_kwargs)
+    except TypeError:
+        photometry = IterativePSFPhotometry(localbkg_estimator=localbkg, **psf_kwargs)
 
     result = photometry(crop - median, init_params=init_tbl)
     if result is None or len(result) == 0:
@@ -509,7 +718,52 @@ def fit_one_star(full_data, epsf, primary_xy_full, other_xy_full, fwhm_guess_px,
     if flux_err is None or flux_err <= 0 or flux / flux_err < min_snr:
         return None, fwhm_px, f"SNR below floor ({min_snr})"
 
-    return (flux, flux_err), fwhm_px, None
+    apcorr = aperture_correction_ratio(photometry, crop - median, result, i, epsf, flux, fwhm_px)
+    return (flux, flux_err, apcorr), fwhm_px, None
+
+
+# Issue #76: aperture-correction radius, in multiples of the star's FWHM estimate. 1.7x is the
+# same multiplier VariLab's Aperture mode uses. Tuned on M15 (10 comps vs catalog V, C9
+# excluded): 1.25x rms 0.035, 1.5x 0.030, 1.7x 0.033 with the smallest brightness trend,
+# 2.0x 0.048, 2.5x 0.073, 3.0x 0.108. Uncorrected PSF was 0.072, Aperture 0.029. Larger radii
+# take in more crowded background, plus unfit faint neighbors, and over-correct.
+APCORR_RADIUS_FWHM = 1.7
+
+
+def aperture_correction_ratio(photometry, data, result, i, epsf, psf_flux, fwhm_px):
+    """Issue #76 — (aperture flux / PSF flux) for fitted source i, measured with every OTHER fitted
+    source subtracted. One shared ePSF can't follow star shape changes across the frame; a star
+    wider than the template leaves flux outside the fit and reads too faint, a narrower one too
+    bright (M15: per-comp PSF-minus-Aperture tracked each star's own width, +0.22 to -0.06 mag).
+    This ratio measures that mismatch per star; main() applies each star's median ratio over the
+    run as a constant factor, so the PSF fit's frame-to-frame precision is kept. Returns None if
+    it can't be measured."""
+    try:
+        from photutils.aperture import CircularAperture, aperture_photometry
+        ext = _epsf_extent_px(epsf)
+        shape = (ext, ext) if ext % 2 == 1 else (ext - 1, ext - 1)
+        resid = photometry.make_residual_image(data, psf_shape=shape)
+        x, y = float(result["x_fit"][i]), float(result["y_fit"][i])
+        r = APCORR_RADIUS_FWHM * fwhm_px
+        if x - r < 0 or y - r < 0 or x + r >= data.shape[1] or y + r >= data.shape[0]:
+            return None
+        # put this star's own fitted model back on the residual -> the star alone, neighbors removed
+        star = copy.deepcopy(epsf)
+        star.x_0 = x
+        star.y_0 = y
+        star.flux = psf_flux
+        h = int(np.ceil(r)) + 1
+        ix, iy = int(round(x)), int(round(y))
+        yy, xx = np.mgrid[iy - h:iy + h + 1, ix - h:ix + h + 1]
+        img = resid[iy - h:iy + h + 1, ix - h:ix + h + 1] + star(xx, yy)
+        bkg = float(result["local_bkg"][i]) if "local_bkg" in result.colnames else 0.0
+        ap = CircularAperture((x - (ix - h), y - (iy - h)), r)
+        ap_flux = float(aperture_photometry(img - bkg, ap, method="exact")["aperture_sum"][0])
+        ratio = ap_flux / psf_flux
+        return ratio if np.isfinite(ratio) and 0.3 < ratio < 3.0 else None
+    except Exception as ex:
+        print(f"aperture correction failed: {ex}", file=sys.stderr)
+        return None
 
 
 # Per-worker-process state for the ProcessPoolExecutor pool below. Set once per worker via
@@ -518,18 +772,20 @@ def fit_one_star(full_data, epsf, primary_xy_full, other_xy_full, fwhm_guess_px,
 _WORKER_STATE = {}
 
 
-def _init_worker(job, epsf, fwhm_guess_px, target_neighbors_radec):
+def _init_worker(job, epsfs, fwhm_guess_px, target_neighbors_radec):
     _WORKER_STATE["job"] = job
-    _WORKER_STATE["epsf"] = epsf
+    _WORKER_STATE["epsfs"] = epsfs   # list of ePSFs, one per time-block (index 0 = global/fallback)
     _WORKER_STATE["fwhm_guess_px"] = fwhm_guess_px
     _WORKER_STATE["target_neighbors_radec"] = target_neighbors_radec
 
 
-def _run_frame_worker(path):
+def _run_frame_worker(path, block_idx=0):
+    epsfs = _WORKER_STATE["epsfs"]
+    epsf = epsfs[block_idx] if 0 <= block_idx < len(epsfs) else epsfs[0]
     return run_frame(
         path,
         _WORKER_STATE["job"],
-        _WORKER_STATE["epsf"],
+        epsf,
         _WORKER_STATE["fwhm_guess_px"],
         _WORKER_STATE["target_neighbors_radec"],
     )
@@ -552,7 +808,9 @@ def run_frame(path, job, epsf, fwhm_guess_px, target_neighbors_radec=()):
     all_xy_full = [target_xy_full] + comp_xy_full
     labels = [job["target"].get("label", "Target")] + [c.get("label", f"C{i+1}") for i, c in enumerate(job["comps"])]
 
-    out = {"jd": get_jd(header), "airmass": header.get("AIRMASS")}
+    # "file" and each star's "<label>_note" (why it could not be measured on this frame) let the
+    # app show the frame name and the real reason instead of a generic "not measurable".
+    out = {"file": Path(path).name, "jd": get_jd(header), "airmass": header.get("AIRMASS")}
     fwhms = []
     any_ok = False
     for i, label in enumerate(labels):
@@ -566,10 +824,15 @@ def run_frame(path, job, epsf, fwhm_guess_px, target_neighbors_radec=()):
         if res is None:
             out[f"{label}_flux"] = None
             out[f"{label}_flux_err"] = None
+            out[f"{label}_apcorr"] = None
+            # no commas: the app splits this CSV on commas
+            out[f"{label}_note"] = (err or "not measured").replace(",", ";")
             continue
-        flux, flux_err = res
+        flux, flux_err, apcorr = res
         out[f"{label}_flux"] = flux
         out[f"{label}_flux_err"] = flux_err
+        out[f"{label}_apcorr"] = apcorr
+        out[f"{label}_note"] = ""
         any_ok = True
 
     if not any_ok:
@@ -578,44 +841,82 @@ def run_frame(path, job, epsf, fwhm_guess_px, target_neighbors_radec=()):
     return out, None
 
 
+def _terminate_child_processes():
+    """Force-terminate any surviving worker processes (issue #60).
+
+    ProcessPoolExecutor's own shutdown normally reaps its workers, but on a hard failure
+    (BrokenProcessPool, an exception mid-run, or the interpreter tearing down) a worker can be
+    left alive. Orphaned workers each retain numpy/OpenBLAS/astropy and pile up across repeated
+    runs until system commit memory is exhausted (which then breaks "several targets" at once).
+    This sweeps multiprocessing's child registry — which the pool's workers are part of — and
+    terminates, then kills, anything still running. Best-effort; never raises.
+    """
+    try:
+        import multiprocessing
+        children = multiprocessing.active_children()
+        for p in children:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in children:
+            try:
+                p.join(timeout=2)
+                if p.is_alive():
+                    p.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: python psf_engine.py job.json", file=sys.stderr)
         sys.exit(2)
 
     job = load_job(sys.argv[1])
-    files = list_fits(job["input_dir"])
+    files = list_fits(job["input_dir"], job.get("exclude_files"))
     if not files:
         print("no FITS files found in input_dir", file=sys.stderr)
         sys.exit(1)
 
     labels = [job["target"].get("label", "Target")] + [c.get("label", f"C{i+1}") for i, c in enumerate(job["comps"])]
-    fieldnames = ["jd", "airmass", "fwhm_px"]
+    fieldnames = ["file", "jd", "airmass", "fwhm_px"]
     for label in labels:
-        fieldnames += [f"{label}_flux", f"{label}_flux_err"]
+        fieldnames += [f"{label}_flux", f"{label}_flux_err", f"{label}_apcorr", f"{label}_note"]
 
-    log("Checking for a known close neighbor of the target (Gaia cone search)...")
-    target_neighbors = find_target_neighbors(
-        job["target"]["ra"], job["target"]["dec"], job["neighbor_search_radius_arcsec"])
-    if target_neighbors:
-        log(f"Found {len(target_neighbors)} neighbor(s) within "
-            f"{job['neighbor_search_radius_arcsec']}\" of the target — will always be "
-            f"fit simultaneously with it.")
+    # Prefer neighbors the C# comp-star step already found (it queried Gaia there) — passed in
+    # job["target_neighbors"] — and skip our own lookup entirely. That re-query hits ESA's Gaia
+    # TAP server, which is slow and flaky (it once stalled a whole run ~21 min before the timeout
+    # in find_target_neighbors was added), and it's redundant: comp selection already has the data.
+    # Only fall back to our own (now timeout-bounded) lookup when the key is absent — e.g. the
+    # comp step's Gaia query didn't run, or an older caller that doesn't supply it.
+    if "target_neighbors" in job:
+        target_neighbors = [(float(n["ra"]), float(n["dec"])) for n in job["target_neighbors"]]
+        if target_neighbors:
+            log(f"Using {len(target_neighbors)} known neighbor(s) from comp-star selection "
+                f"(Gaia already queried there) — will always be fit simultaneously with the target.")
+        else:
+            log("Comp-star selection found no close neighbor — target will be fit as an isolated star.")
     else:
-        log("No neighbor found — target will be fit as an isolated star.")
+        log("Checking for a known close neighbor of the target (Gaia cone search)...")
+        target_neighbors = find_target_neighbors(
+            job["target"]["ra"], job["target"]["dec"], job["neighbor_search_radius_arcsec"])
+        if target_neighbors:
+            log(f"Found {len(target_neighbors)} neighbor(s) within "
+                f"{job['neighbor_search_radius_arcsec']}\" of the target — will always be "
+                f"fit simultaneously with it.")
+        else:
+            log("No neighbor found — target will be fit as an isolated star.")
 
     # A rough FWHM estimate on the reference frame, just to size the ePSF-building crop
     # and its isolation threshold — refined per-star/per-frame later regardless.
-    with fits.open(files[0]) as hdul:
-        ref_header = hdul[0].header
-        ref_data = hdul[0].data.astype(float)
-    ref_wcs = WCS(ref_header)
-    target_xy_ref = sky_to_pixel(ref_wcs, job["target"]["ra"], job["target"]["dec"])
-    _, ref_median, ref_std = sigma_clipped_stats(
-        ref_data[max(0, int(target_xy_ref[1]) - 100):int(target_xy_ref[1]) + 100,
-                 max(0, int(target_xy_ref[0]) - 100):int(target_xy_ref[0]) + 100], sigma=3.0)
-    fwhm_guess_px = estimate_fwhm_px(ref_data, ref_median, ref_std, [target_xy_ref])
-    log(f"Initial FWHM estimate: {fwhm_guess_px:.2f}px")
+    # Issue #75: measured from the target AND every comp (median), not the target alone — a
+    # single-star, pixel-snapped estimate swung with sub-pixel changes in the target position
+    # and moved PSF magnitudes by up to ~0.3 mag.
+    target_xy_ref, fwhm_guess_px, n_fwhm = frame_anchor_and_fwhm(files[0], job)
+    log(f"Initial FWHM estimate: {fwhm_guess_px:.2f}px (median of {n_fwhm} star(s))")
 
     log("Building shared ePSF from reference frame...")
     epsf, n_epsf_stars = build_shared_epsf(files[0], target_xy_ref, fwhm_guess_px,
@@ -623,7 +924,43 @@ def main():
     if epsf is None:
         print("Could not build a shared ePSF from the reference frame", file=sys.stderr)
         sys.exit(1)
-    log(f"Shared ePSF built from {n_epsf_stars} stars — reused fixed for every frame below.")
+    log(f"Global ePSF built from {n_epsf_stars} stars (fallback / single-static model).")
+
+    # Crowded-field improvement: optionally rebuild the ePSF periodically across the run rather
+    # than using one static model for every frame. A static ePSF cannot track frame-to-frame
+    # seeing/focus changes, so it mis-fits (and mis-deblends close neighbors of) the target as
+    # conditions drift — the main reason PSF Fit can be noisier than Aperture on crowded/blended
+    # targets. Frames are processed in chronological (filename) order; each contiguous block of
+    # `epsf_rebuild_interval` frames gets its own ePSF built from that block's middle frame.
+    # Issue #75: frames are individually plate-solved, NOT on a common pixel grid (the target
+    # drifted ~110 px across one M15 night), so each block's build is anchored on the target's
+    # position projected through THAT frame's own WCS, with an FWHM measured on that frame —
+    # reusing frame 1's pixel anchor put the target-exclusion zone in the wrong place.
+    # interval <= 0 keeps a single static ePSF.
+    interval = int(job.get("epsf_rebuild_interval", 0) or 0)
+    block_epsfs = [epsf]                       # index 0 = global fallback / single-static case
+    block_of = {p.name: 0 for p in files}
+    if interval > 0 and len(files) > interval:
+        n_blocks = (len(files) + interval - 1) // interval
+        log(f"Periodic ePSF: rebuilding every {interval} frames -> {n_blocks} block(s).")
+        block_epsfs = []
+        for b in range(n_blocks):
+            block = files[b * interval:(b + 1) * interval]
+            rep = block[len(block) // 2]
+            rep_xy, rep_fwhm, _ = frame_anchor_and_fwhm(rep, job, fallback_fwhm=fwhm_guess_px)
+            be, bn = build_shared_epsf(rep, rep_xy, rep_fwhm,
+                                       saturation_adu=job["saturation_adu"])
+            if be is None:
+                be, bn = epsf, n_epsf_stars    # this block couldn't build one -> use the global model
+                log(f"  block {b + 1}/{n_blocks}: build failed on {rep.name} -> using global ePSF")
+            else:
+                log(f"  block {b + 1}/{n_blocks}: ePSF from {rep.name} ({bn} stars, FWHM {rep_fwhm:.2f}px, "
+                    f"target at x={rep_xy[0]:.0f} y={rep_xy[1]:.0f})")
+            block_epsfs.append(be)
+        for idx, p in enumerate(files):
+            block_of[p.name] = min(idx // interval, len(block_epsfs) - 1)
+    else:
+        log("Periodic ePSF disabled — single static ePSF reused for every frame.")
 
     import csv
 
@@ -637,14 +974,18 @@ def main():
     out_path = Path(job["output_csv"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     progress_path = out_path.with_name(out_path.name + ".progress")
+    # Issue #76: per-frame rows (raw PSF fluxes + each star's aperture-correction ratio) go to a
+    # ".raw" sidecar as before (resumable); the corrected CSV the app reads is written from it
+    # once every frame is done, because the correction is each star's median over the whole run.
+    raw_path = out_path.with_name(out_path.name + ".raw")
 
     done_files = set()
     if progress_path.exists():
         done_files = set(progress_path.read_text(encoding="utf-8").splitlines())
         log(f"Resuming: {len(done_files)} frame(s) already attempted in a previous run.")
 
-    write_header = not out_path.exists() or out_path.stat().st_size == 0
-    csv_f = open(out_path, "a", newline="", encoding="utf-8")
+    write_header = not raw_path.exists() or raw_path.stat().st_size == 0
+    csv_f = open(raw_path, "a", newline="", encoding="utf-8")
     writer = csv.DictWriter(csv_f, fieldnames=fieldnames)
     if write_header:
         writer.writeheader()
@@ -662,50 +1003,132 @@ def main():
     # CPU-bound numpy/photutils work, which the GIL would serialize under threads anyway.
     # epsf/job/fwhm_guess_px/target_neighbors are sent to each worker once via the pool
     # initializer (module-level _WORKER_STATE) rather than re-pickled on every single frame.
-    # Capped well below core count, matching the same choice (and the same reasoning) made in
-    # PhotometryService.cs's Aperture-mode parallelization: measured directly on real data (20
-    # frames), 4 workers finished in the same wall time as (cpu_count() or 1) - 1 = 23 workers
+    # Capped well below core count by default, matching the same choice (and the same reasoning)
+    # made in PhotometryService.cs's Aperture-mode parallelization: measured directly on real data
+    # (20 frames), 4 workers finished in the same wall time as (cpu_count() or 1) - 1 = 23 workers
     # (17.3s vs 17.1s) — no throughput benefit from the higher count here, just 23 concurrent
-    # Python processes each independently loading astropy/photutils/numpy for no payoff. Don't
-    # raise this back toward core count without re-measuring on real data first.
-    n_workers = min(4, max(1, (os.cpu_count() or 1) - 1))
+    # Python processes each independently loading astropy/photutils/numpy for no payoff on THAT
+    # machine/storage. Issue #47 — now a user setting (Tools -> Settings -> Performance, default
+    # 4) rather than hardcoded, since disk medium and core count vary a lot across machines;
+    # max_parallel_workers <= 0 (unset / older job.json) falls back to the original default.
+    configured = int(job.get("max_parallel_workers", 0) or 0)
+    n_workers = max(1, min(configured, os.cpu_count() or 1)) if configured > 0 \
+        else min(4, max(1, (os.cpu_count() or 1) - 1))
     log(f"Running {len(pending)} frame(s) across {n_workers} worker process(es) "
         f"({n_skipped_resume} already done from a previous run)...")
 
-    with ProcessPoolExecutor(
-        max_workers=n_workers,
-        initializer=_init_worker,
-        initargs=(job, epsf, fwhm_guess_px, target_neighbors),
-    ) as executor:
-        futures = {executor.submit(_run_frame_worker, path): path for path in pending}
-        completed = 0
-        for future in as_completed(futures):
-            path = futures[future]
-            completed += 1
+    # Issue #60: create the pool explicitly and tear it down in a finally so a failed or
+    # crashing run can NEVER leave orphaned worker processes behind. Left running, those workers
+    # (each holding numpy/OpenBLAS/astropy) accumulate across repeated runs and exhaust system
+    # commit memory, which then breaks "several targets" at once.
+    #
+    # Issue #77: workers are recycled by running the frames in CHUNKS, each with a fresh pool that
+    # is fully shut down before the next starts, so a long run's per-worker memory growth stays
+    # bounded. This replaces ProcessPoolExecutor(max_tasks_per_child=50), which deadlocks on
+    # Python 3.13 (Windows) the moment the first worker is replaced: a 447-frame NGC 5139 run
+    # with 4 workers hung forever at exactly frame 200 (4 x 50), and a 60-task toy pool with
+    # max_tasks_per_child=5 reproduces the hang every time (same pool without it: 0.8 s).
+    FRAMES_PER_WORKER_PER_POOL = 50
+    chunk_size = n_workers * FRAMES_PER_WORKER_PER_POOL
+    completed = 0
+    try:
+        for start in range(0, len(pending), chunk_size):
+            chunk = pending[start:start + chunk_size]
+            executor = ProcessPoolExecutor(
+                max_workers=n_workers,
+                initializer=_init_worker,
+                initargs=(job, block_epsfs, fwhm_guess_px, target_neighbors),
+            )
             try:
-                row, err = future.result()
-            except Exception as ex:
-                import traceback
+                futures = {executor.submit(_run_frame_worker, path, block_of[path.name]): path for path in chunk}
+                for future in as_completed(futures):
+                    path = futures[future]
+                    completed += 1
+                    try:
+                        row, err = future.result()
+                    except Exception as ex:
+                        import traceback
 
-                traceback.print_exc()
-                row, err = None, f"exception: {ex}"
+                        traceback.print_exc()
+                        row, err = None, f"exception: {ex}"
 
-            log(f"Frame {completed}/{len(pending)}: {path.name}")
-            progress_f.write(path.name + "\n")
-            progress_f.flush()
+                    log(f"Frame {completed}/{len(pending)}: {path.name}")
+                    progress_f.write(path.name + "\n")
+                    progress_f.flush()
 
-            if row is None:
-                log(f"  skipped: {err}")
-                continue
-            writer.writerow(row)
-            csv_f.flush()
-            n_written += 1
+                    if row is None:
+                        log(f"  skipped: {err}")
+                        continue
+                    writer.writerow(row)
+                    csv_f.flush()
+                    n_written += 1
+                # Normal end of a chunk: every future is done, so a waiting shutdown returns
+                # promptly and the workers exit before the next chunk's pool starts.
+                executor.shutdown(wait=True)
+            finally:
+                # wait=False + cancel_futures so a wedged worker can't make cleanup itself hang;
+                # then a belt-and-suspenders sweep force-terminates any worker still alive.
+                executor.shutdown(wait=False, cancel_futures=True)
+                _terminate_child_processes()
+    finally:
+        csv_f.close()
+        progress_f.close()
 
-    csv_f.close()
-    progress_f.close()
+    write_corrected_csv(raw_path, out_path, labels, fieldnames)
     log(f"Done: wrote {n_written} new row(s) this run "
         f"({n_skipped_resume} already done from a previous run) to {out_path}")
 
 
+def write_corrected_csv(raw_path, out_path, labels, fieldnames):
+    """Issue #76 — apply each star's aperture correction (its median aperture/PSF flux ratio over
+    the run) to its flux and flux error, and write the CSV the app reads. A constant per star, so
+    the light curve's frame-to-frame shape is untouched; only each star's absolute level moves.
+    A star with no measurable ratio gets the median of the other stars' factors (NOT 1.0 - every
+    ratio also carries the shared template's own enclosed-flux fraction, so 1.0 would offset it)."""
+    import csv
+    with open(raw_path, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    def num(v):
+        try:
+            x = float(v)
+            return x if np.isfinite(x) else None
+        except (TypeError, ValueError):
+            return None
+
+    factors = {}
+    for label in labels:
+        vals = [num(r.get(f"{label}_apcorr")) for r in rows]
+        vals = [v for v in vals if v is not None]
+        factors[label] = float(np.median(vals)) if len(vals) >= 3 else None
+    known = [v for v in factors.values() if v is not None]
+    fallback = float(np.median(known)) if known else 1.0
+    for label in labels:
+        if factors[label] is None:
+            factors[label] = fallback
+            log(f"Aperture correction: {label} not measurable - using the ensemble median factor")
+    ref = float(np.median(list(factors.values())))
+    log("Aperture correction (#76), relative to the ensemble median: " +
+        ", ".join(f"{lab} {-2.5 * np.log10(factors[lab] / ref):+.3f} mag" for lab in labels))
+
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        for r in rows:
+            o = dict(r)
+            for label in labels:
+                for col in (f"{label}_flux", f"{label}_flux_err"):
+                    v = num(r.get(col))
+                    o[col] = "" if v is None else v * factors[label]
+                o[f"{label}_apcorr"] = factors[label]
+            w.writerow(o)
+
+
 if __name__ == "__main__":
-    main()
+    # Issue #60: a final safety net — even if main() raises before its own finally can run
+    # (or a helper spawns children outside the pool), reap any lingering workers on the way out
+    # so the process never exits leaving orphans behind.
+    try:
+        main()
+    finally:
+        _terminate_child_processes()

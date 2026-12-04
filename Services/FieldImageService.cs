@@ -95,6 +95,17 @@ public static class FieldImageService
         return true;
     }
 
+    /// <summary>Issue #63 — the whole reference frame as a stretched grayscale bitmap (same
+    /// percentile stretch as the annotated export), for the interactive target-picker popup.
+    /// bitmap(col,row) == image[row,col] (no Y-flip), matching how this service places markers,
+    /// so a click at bitmap(col,row) maps to FITS pixel (col,row) for WcsService.PixelToSky.</summary>
+    public static WriteableBitmap? BuildFullFrameBitmap(float[,] image)
+    {
+        int rows = image.GetLength(0), cols = image.GetLength(1);
+        if (cols < 2 || rows < 2) return null;
+        return BuildStretchedBitmap(image, 0, 0, cols, rows);
+    }
+
     /// <summary>Percentile-clip stretch (1st–99.5th) mapped to an 8-bit grayscale bitmap —
     /// wide enough to keep faint field stars visible without a handful of bright pixels
     /// (the target's own core, most likely) crushing everything else to black.</summary>

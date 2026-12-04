@@ -1,6 +1,7 @@
-using CommunityToolkit.Mvvm.ComponentModel;
+﻿using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading;
@@ -35,6 +36,13 @@ public partial class CompRow : ObservableObject
     /// <summary>Back-reference to the original selected star (null for rejected rows) — lets
     /// PhotometryViewModel filter out user-deselected comps without any id-matching.</summary>
     public GaiaCompService.CompStarInfo? Source { get; }
+
+    /// <summary>Catalog name shown in the list and the Field Viewer tooltip (AUID
+    /// label for VSP stars, Gaia DR3 id otherwise); blank for rejected rows.</summary>
+    public string Name => NameOverride ?? Source?.DisplayName ?? "";
+
+    /// <summary>Set for the target's row, which has no comp catalog entry.</summary>
+    public string? NameOverride { get; init; }
 
     /// <summary>Only meaningful when <see cref="Selected"/> is true. Defaults to included;
     /// unchecking it on the Comp Stars tab excludes this comp from Photometry without removing
@@ -79,7 +87,7 @@ public partial class CompStarsViewModel : ViewModelBase
         // when explicitly told to, so this has to be wired to fire whenever LookupFailed changes.
         _data.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(DataViewModel.LookupFailed))
+            if (e.PropertyName is nameof(DataViewModel.LookupFailed) or nameof(DataViewModel.IsLookingUp))
             {
                 RunCommand.NotifyCanExecuteChanged();
                 OnPropertyChanged(nameof(CanRunNow));
@@ -97,6 +105,28 @@ public partial class CompStarsViewModel : ViewModelBase
     /// blocking check (there's no fallback target to swap in the way a bad comp candidate can
     /// just be replaced). Null when the target is clear.</summary>
     [ObservableProperty] private string? _targetNeighborWarning  = null;
+
+    /// <summary>Close neighbors of the target found during comp-star selection's Gaia query, handed
+    /// to the PSF-fit engine so it can seed them into the fit without repeating the (slow, ESA-only)
+    /// lookup itself. Null when the Gaia query didn't run (engine falls back to its own timeout-bounded
+    /// lookup); a real (possibly empty) list when it did. Not an ObservableProperty — read by
+    /// PhotometryViewModel when launching a PSF run, not bound to the UI.</summary>
+    public IReadOnlyList<(double Ra, double Dec)>? TargetNeighbors { get; private set; }
+
+    // Issue #61 — the target's proper-motion-corrected position (observation epoch) from the
+    // Stone-method Gaia match; read by PhotometryViewModel so the run measures the target where
+    // it actually sits in the frame. Null when no PM was available (callers use the raw coords).
+    /// <summary>The frame the last Comp Stars run chose its comps on (the first frame not
+    /// excluded at the time). The Field Viewer warns if that frame is later excluded.</summary>
+    public string? ReferenceFramePath { get; private set; }
+
+    public double? TargetRaCorrected  { get; private set; }
+    public double? TargetDecCorrected { get; private set; }
+
+    /// <summary>The target's own Gaia DR3 magnitude and color from the Stone-method match, so the
+    /// Results tab can transform them to the observed band for magnitude vetting (AID + Gaia).</summary>
+    public double? TargetGMag  { get; private set; }
+    public double? TargetBpRp  { get; private set; }
 
     /// <summary>
     /// Wired by the code-behind to show a modal confirmation when Gaia, VSP, or APASS fails
@@ -136,6 +166,20 @@ public partial class CompStarsViewModel : ViewModelBase
     /// </summary>
     public ObservableCollection<CompRow> Rows { get; } = [];
 
+    /// <summary>The target's own row (0 or 1 item), shown above the comp list in the same
+    /// columns so its color, magnitude and SNR can be compared with the comps'.</summary>
+    public ObservableCollection<CompRow> TargetRows { get; } = [];
+
+    /// <summary>The target as measured by the last run (also feeds the Field Viewer tooltip).</summary>
+    public GaiaCompService.TargetStarInfo? TargetInfo { get; private set; }
+    [ObservableProperty] private bool _hasTargetRow;
+
+    /// <summary>Other stars the comp search considered but didn't use, with the reason (Field Viewer tooltips).</summary>
+    public IReadOnlyList<GaiaCompService.FieldStarInfo> FieldStars { get; private set; } = [];
+
+    /// <summary>All Gaia stars the last run downloaded (observation epoch), for neighbor checks.</summary>
+    public IReadOnlyList<GaiaCompService.CatalogStar> FieldCatalog { get; private set; } = [];
+
     /// <summary>Blocks Run only when the Data tab's most recent lookup for the current target
     /// name actually failed — not simply "never looked up," which also leaves LookupFailed
     /// false and keeps this legitimate (e.g. RA/Dec typed in directly, no lookup ever used).
@@ -148,7 +192,7 @@ public partial class CompStarsViewModel : ViewModelBase
     /// explicit IsEnabled binding would just override), so CanRun's result needs its own
     /// change notification wired in on both triggers (IsRunning, Data tab's LookupFailed) to
     /// actually reach the UI.</summary>
-    public bool CanRunNow => !IsRunning && CanRun();
+    public bool CanRunNow => !IsRunning && CanRun() && !_data.IsLookingUp;   // not while the target is being looked up (e.g. right after Configure Target)
 
     partial void OnIsRunningChanged(bool value) => OnPropertyChanged(nameof(CanRunNow));
 
@@ -170,13 +214,17 @@ public partial class CompStarsViewModel : ViewModelBase
     {
         if (IsRunning) return;
 
-        var fitsPath = FitsHeaderService.FindFirstFits(_data.InputDirectory);
+        // Issue #64 — the reference frame is the first frame the user has NOT excluded.
+        var fitsPath = FrameExclusionService.FindIncludedFits(_data.InputDirectory).FirstOrDefault();
         if (fitsPath is null)
         {
-            Status = "No FITS files found in the input directory.";
+            Status = FitsHeaderService.FindAllFits(_data.InputDirectory).Length > 0
+                ? "Every frame is excluded (Field Viewer) — restore at least one."
+                : "No FITS files found in the input directory.";
             ReportFailure("Comp Stars", Status);
             return;
         }
+        ReferenceFramePath = fitsPath;
 
         // Pre-flight check: a dataset that was never plate-solved (or barely was — e.g. only
         // 1 of 89 frames actually has a WCS) wastes the user's time running comp-star selection
@@ -214,8 +262,18 @@ public partial class CompStarsViewModel : ViewModelBase
         Stars.Clear();
         RejectedStars.Clear();
         Rows.Clear();
+        TargetRows.Clear();
+        TargetInfo = null;
+        FieldStars = [];
+        FieldCatalog = [];
+        HasTargetRow = false;
         Log = "";
         TargetNeighborWarning = null;
+        TargetNeighbors = null;
+        TargetRaCorrected = null;
+        TargetDecCorrected = null;
+        TargetGMag = null;
+        TargetBpRp = null;
         IsRunning = true;
         StartElapsedTimer();
         Status = "Running Stone method comp-star selection…";
@@ -238,10 +296,25 @@ public partial class CompStarsViewModel : ViewModelBase
                 confirmOnSourceFailure: ConfirmOnSourceFailure,
                 notifyTargetNotInFrame: NotifyTargetNotInFrame,
                 notifyTargetOffFrame: NotifyTargetOffFrame,
-                ct: _cts.Token);
+                ct: _cts.Token,
+                targetEpoch: _data.TargetEpoch);
 
             Status = result.StatusMessage;
             TargetNeighborWarning = result.TargetNeighborWarning;
+            TargetNeighbors = result.TargetNeighbors;
+            TargetRaCorrected = result.TargetRaCorrected;    // issue #61
+            TargetDecCorrected = result.TargetDecCorrected;
+            TargetGMag = result.TargetGMag;                  // for AID + Gaia magnitude vetting
+            TargetBpRp = result.TargetBpRp;
+            TargetInfo = result.Target;
+            FieldStars = result.FieldStars ?? [];
+            FieldCatalog = result.FieldCatalog ?? [];
+            if (result.Target is { } t)
+                TargetRows.Add(new CompRow(true, "", "Target", t.X ?? 0, t.Y ?? 0, t.EstMag, t.EstMagSource ?? "—",
+                    _data.FilterCode, t.FwhmPx, t.Snr, "Target", 0.0, t.BpRp, t.Ruwe,
+                    t.Saturated ? "saturated on the reference frame" : null)
+                    { NameOverride = string.IsNullOrWhiteSpace(_data.TargetName) ? t.DisplayName : $"{_data.TargetName} ({t.DisplayName})" });
+            HasTargetRow = TargetRows.Count > 0;
             if (result.Stars is not null)
             {
                 int compIndex = 1;
@@ -286,7 +359,7 @@ public partial class CompStarsViewModel : ViewModelBase
         }
         catch (System.OperationCanceledException)
         {
-            Status = "Cancelled.";
+            Status = "Canceled.";
         }
         catch (System.Exception ex)
         {
@@ -307,14 +380,160 @@ public partial class CompStarsViewModel : ViewModelBase
     /// <summary>Resets comp-star selection results back to their pre-run state — called when
     /// the Data tab's input directory changes, so a new dataset doesn't show stale comps
     /// selected for the previous one. Cancels an in-progress run first, if any.</summary>
+    /// <summary>Issue #64 — raised by the Field Viewer button; the main window opens the viewer.</summary>
+    public Action? OpenFieldViewerRequested { get; set; }
+
+    [RelayCommand]
+    private void OpenFieldViewer()
+    {
+        if (string.IsNullOrWhiteSpace(_data.InputDirectory)) { Status = "Choose a Target Directory on the Data tab first."; return; }
+        OpenFieldViewerRequested?.Invoke();
+    }
+
+    /// <summary>Issue #64 — adds a comparison star chosen on the image (Field Viewer): a rejected
+    /// candidate the user overrides, or any star with a magnitude the user supplies. It joins the
+    /// ensemble exactly like an automatically selected comp (included, labeled C{n}), and is
+    /// listed in the AAVSO notes and Excel report. Returns the label, or null when the reference
+    /// frame has no plate solution.</summary>
+    public string? AddManualComp(double ra, double dec, double mag, string magSource, string catalogSource, string filter,
+                                 CompRow? replacesRejected = null, GaiaCompService.FieldStarInfo? fromFieldStar = null)
+    {
+        // A comp added from one of the Field Viewer's "other stars" keeps its catalog identity
+        // (Gaia id, AAVSO AUID/chart label) and color/RUWE, so the list shows its name, not "manual".
+        var fs = fromFieldStar;
+        var refPath = FrameExclusionService.FindIncludedFits(_data.InputDirectory).FirstOrDefault();
+        if (refPath is null) return null;
+        var w = WcsService.ReadWcs(FitsHeaderService.Read(refPath));
+        if (w is null) return null;
+        var px = WcsService.SkyToPixel(w, ra, dec);
+        if (px is null) return null;
+        double sep = double.NaN;
+        double? tRa = TargetRaCorrected, tDec = TargetDecCorrected;
+        if (tRa is null && CoordinateParser.TryParseRa(_data.TargetRaText, out var r0) && CoordinateParser.TryParseDec(_data.TargetDecText, out var d0)) { tRa = r0; tDec = d0; }
+        if (tRa is { } a && tDec is { } b)
+        {
+            double dRa = (ra - a) * Math.Cos(b * Math.PI / 180.0), dDec = dec - b;
+            sep = Math.Sqrt(dRa * dRa + dDec * dDec) * 3600.0;
+        }
+        int n = Rows.Count(r => r.Selected) + 1;
+        while (Rows.Any(r => r.Label == $"C{n}")) n++;
+        string label = $"C{n}";
+        var info = new GaiaCompService.CompStarInfo(px.Value.X, px.Value.Y, ra, dec, mag, null, magSource, filter,
+            null, null, false, catalogSource, fs?.GaiaId, fs?.Auid, double.IsFinite(sep) ? sep : 0, fs?.BpRp, fs?.Ruwe, fs?.VspLabel);
+        Stars.Add(info);
+        if (replacesRejected is not null) Rows.Remove(replacesRejected);
+        Rows.Insert(Rows.Count(r => r.Selected), new CompRow(true, "✚", label, px.Value.X, px.Value.Y, mag, magSource, filter,
+            null, null, catalogSource, double.IsFinite(sep) ? sep : null, fs?.BpRp, fs?.Ruwe, "added by you in the Field Viewer", info));
+        SessionLogService.Write($"[CompStars] Manual comp {label} added: RA {ra:F6} Dec {dec:F6} mag {mag:F3} ({magSource})");
+        return label;
+    }
+
     public void Clear()
     {
         if (IsRunning) _cts?.Cancel();
         Stars.Clear();
         RejectedStars.Clear();
         Rows.Clear();
+        TargetRows.Clear();
+        TargetInfo = null;
+        FieldStars = [];
+        FieldCatalog = [];
+        HasTargetRow = false;
         Log = "";
         Status = "Not run yet.";
         TargetNeighborWarning = null;
+        TargetNeighbors = null;
+        TargetRaCorrected = null;
+        TargetDecCorrected = null;
+        TargetGMag = null;
+        TargetBpRp = null;
+    }
+
+    // ── Batch Process (Manual mode) ──────────────────────────────────────────────────────
+    /// <summary>"Configuring X (3 of 8) for batch" — shows the strip with Save Comps to Batch.
+    /// Empty when no batch target is being configured.</summary>
+    [ObservableProperty] private string _batchConfigText = "";
+    public bool IsBatchConfiguring => !string.IsNullOrEmpty(BatchConfigText);
+    partial void OnBatchConfigTextChanged(string value) => OnPropertyChanged(nameof(IsBatchConfiguring));
+
+    /// <summary>Set by the batch coordinator; invoked by Save Comps to Batch.</summary>
+    public Action? SaveCompsToBatchRequested { get; set; }
+
+    [RelayCommand]
+    private void SaveCompsToBatch()
+    {
+        if (IsRunning) { Status = "Wait for comp-star selection to finish."; return; }
+        if (!Rows.Any(r => r.Selected && r.IsIncluded && r.Source is not null))
+        {
+            Status = "No comparison star is included — run the selection, or include at least one comp, before saving.";
+            return;
+        }
+        SaveCompsToBatchRequested?.Invoke();
+    }
+
+    public BatchSetupService.CompSnapshot TakeBatchSnapshot(BatchSetupService.TargetSnapshot target) => new()
+    {
+        Target = target,
+        Stars = Stars.ToList(),
+        SelectedRows = Rows.Where(r => r.Selected && r.Source is not null)
+            .Select(r => new BatchSetupService.CompRowSnapshot(Stars.IndexOf(r.Source!), r.Label, r.StatusGlyph, r.Reason, r.IsIncluded))
+            .Where(r => r.StarIndex >= 0).ToList(),
+        RejectedRows = Rows.Where(r => !r.Selected)
+            .Select(r => new BatchSetupService.RejectedRowSnapshot(r.X, r.Y, r.Mag, r.MagSource, r.CatalogSource, r.Reason)).ToList(),
+        RejectedStars = RejectedStars.ToList(),
+        TargetInfo = TargetInfo,
+        TargetRaCorrected = TargetRaCorrected, TargetDecCorrected = TargetDecCorrected,
+        TargetGMag = TargetGMag, TargetBpRp = TargetBpRp,
+        TargetNeighbors = TargetNeighbors?.Select(n => new[] { n.Ra, n.Dec }).ToList(),
+        TargetNeighborWarning = TargetNeighborWarning,
+        ReferenceFramePath = ReferenceFramePath,
+        FieldStars = FieldStars.ToList(),
+        FieldCatalog = FieldCatalog.ToList(),
+        Log = Log,
+        SavedUtc = DateTime.UtcNow,
+    };
+
+    /// <summary>Puts a saved comp selection back on this tab (no new selection run), exactly as
+    /// it was saved: the same comps, labels, included/excluded ticks, manual additions and
+    /// rejected candidates, plus the target's corrected position and neighbors.</summary>
+    public void RestoreBatchSnapshot(BatchSetupService.CompSnapshot s)
+    {
+        if (IsRunning) _cts?.Cancel();
+        Stars.Clear(); RejectedStars.Clear(); Rows.Clear(); TargetRows.Clear();
+        foreach (var st in s.Stars) Stars.Add(st);
+        foreach (var rj in s.RejectedStars) RejectedStars.Add(rj);
+        TargetInfo = s.TargetInfo;
+        TargetRaCorrected = s.TargetRaCorrected; TargetDecCorrected = s.TargetDecCorrected;
+        TargetGMag = s.TargetGMag; TargetBpRp = s.TargetBpRp;
+        TargetNeighbors = s.TargetNeighbors?.Where(a => a.Length == 2).Select(a => (a[0], a[1])).ToList();
+        TargetNeighborWarning = s.TargetNeighborWarning;
+        ReferenceFramePath = s.ReferenceFramePath;
+        FieldStars = s.FieldStars ?? [];
+        FieldCatalog = s.FieldCatalog ?? [];
+        if (s.TargetInfo is { } t)
+            TargetRows.Add(new CompRow(true, "", "Target", t.X ?? 0, t.Y ?? 0, t.EstMag, t.EstMagSource ?? "—",
+                _data.FilterCode, t.FwhmPx, t.Snr, "Target", 0.0, t.BpRp, t.Ruwe,
+                t.Saturated ? "saturated on the reference frame" : null)
+                { NameOverride = string.IsNullOrWhiteSpace(_data.TargetName) ? t.DisplayName : $"{_data.TargetName} ({t.DisplayName})" });
+        HasTargetRow = TargetRows.Count > 0;
+        foreach (var r in s.SelectedRows)
+        {
+            if (r.StarIndex < 0 || r.StarIndex >= Stars.Count) continue;
+            var st = Stars[r.StarIndex];
+            Rows.Add(new CompRow(true, r.Glyph, r.Label, st.X, st.Y, st.Mag, st.MagSource, st.FilterBand,
+                st.FwhmPx, st.Snr, st.CatalogSource, st.SepArcsec, st.BpRp, st.Ruwe, r.Reason, st) { IsIncluded = r.Included });
+        }
+        foreach (var r in s.RejectedRows)
+            Rows.Add(new CompRow(false, "✗", null, r.X, r.Y, r.Mag, r.MagSource, null, null, null, r.CatalogSource, null, null, null, r.Reason));
+        Log = s.Log;
+        Status = $"Comps from the batch setup: {s.IncludedCount} included (saved {s.SavedUtc.ToLocalTime():yyyy-MM-dd HH:mm}).";
+    }
+
+    /// <summary>Called when the target is re-picked on the image: the last run's corrected target
+    /// position no longer applies, so Photometry and the Field Viewer use the picked position.</summary>
+    public void ForgetTargetCorrection()
+    {
+        TargetRaCorrected = null;
+        TargetDecCorrected = null;
     }
 }

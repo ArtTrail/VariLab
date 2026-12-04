@@ -1,0 +1,60 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:VariLab.ViewModels"
+        xmlns:ctrl="using:VariLab.Views.Controls"
+        x:Class="VariLab.Views.AperturePreviewWindow"
+        x:DataType="vm:AperturePreviewViewModel"
+        Title="Aperture Preview"
+        Width="1380" Height="920" MinWidth="900" MinHeight="600"
+        WindowStartupLocation="CenterOwner">
+
+    <DockPanel Margin="14">
+
+        <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,10">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Aperture Preview" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Aperture Preview" HelpText="Shows the aperture (yellow) and the inner and outer edges of the annulus (blue) at true scale on the reference frame, around the target and every included comp. One size is used for all stars.&#10;&#10;Use the arrows to change each size, in multiples of the reference FWHM (pixels and arcseconds are shown too). These are the Photometry tab's own settings: a change switches it to Manual.&#10;&#10;Orange marks a cataloged Gaia star inside an aperture (down to 5 mag fainter, about 1% of the light) or a bright one in an annulus. Faint stars in the annulus are harmless.&#10;&#10;The brightness profile under the target shows how much of its light each radius holds; where the curve flattens, the star's light has ended."/>
+            </StackPanel>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="The aperture (yellow) and the annulus (blue, inner and outer edge) drawn at true scale on the reference frame, around the target and every comparison star. One size is used for all of them. Orange marks a cataloged star inside an aperture (down to 5 mag fainter, about 1% of the light) or a bright one in an annulus (down to 2 mag fainter); a few faint stars in the annulus are harmless, since the sky is a clipped mean."/>
+            <TextBlock Classes="hint" Text="{Binding Status}" TextWrapping="Wrap"/>
+
+            <Grid ColumnDefinitions="Auto,Auto,Auto" RowDefinitions="Auto,Auto,Auto" Margin="0,6,0,0">
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Aperture radius:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,3,10,3"/>
+                <NumericUpDown Grid.Row="0" Grid.Column="1" Value="{Binding ApertureFwhm}" Minimum="0.5" Maximum="4" Increment="0.1"
+                               FormatString="0.0#" Width="140" Margin="0,3"/>
+                <TextBlock Grid.Row="0" Grid.Column="2" Text="{Binding ApertureText}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Annulus inner edge:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,3,10,3"/>
+                <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding InnerFwhm}" Minimum="0.7" Maximum="24" Increment="0.1"
+                               FormatString="0.0#" Width="140" Margin="0,3"/>
+                <TextBlock Grid.Row="1" Grid.Column="2" Text="{Binding InnerText}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Annulus outer edge:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,3,10,3"/>
+                <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding OuterFwhm}" Minimum="1.2" Maximum="25" Increment="0.1"
+                               FormatString="0.0#" Width="140" Margin="0,3"/>
+                <TextBlock Grid.Row="2" Grid.Column="2" Text="{Binding OuterText}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="16">
+                <CheckBox Content="Annulus follows the aperture (recommended)" IsChecked="{Binding FollowAperture}"
+                          ToolTip.Tip="Keeps the annulus at the proportions Auto uses as the aperture changes. Moving either annulus edge turns this off."/>
+                <TextBlock Classes="hint" Text="{Binding ModeText}" VerticalAlignment="Center"/>
+            </StackPanel>
+        </StackPanel>
+
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button x:Name="CloseBtn" Classes="primary" Content="Close"/>
+        </StackPanel>
+
+        <Grid ColumnDefinitions="Auto,16,*">
+            <!-- Target: large cut-out + brightness profile -->
+            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="TargetPanel" Spacing="8" Width="420"/>
+            </ScrollViewer>
+            <!-- Comparison stars -->
+            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto">
+                <WrapPanel x:Name="CompPanel" Orientation="Horizontal"/>
+            </ScrollViewer>
+        </Grid>
+    </DockPanel>
+</Window>

@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 
 namespace VariLab.Services;
 
@@ -24,22 +23,26 @@ public static class CoordinateParser
         if (string.IsNullOrWhiteSpace(text)) return false;
         text = text.Trim();
 
-        // Plain decimal degrees — the common case.
-        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var plain))
+        // Plain decimal degrees — the common case. Routed through NumericParseService so a
+        // comma-decimal locale user (e.g. "213,9153") parses correctly. Guarded against ':' and
+        // ' ' so a colon- or space-separated sexagesimal value isn't swallowed here — Normalize
+        // strips spaces, which would otherwise mash "14 15 39.7" into one bogus number.
+        if (!text.Contains(':') && !text.Contains(' ') && NumericParseService.TryParse(text, out var plain))
         {
             degrees = plain;
             return true;
         }
 
         // Sexagesimal: "HH:MM:SS", "HH MM SS", "+DD:MM:SS", "-DD MM SS.S", 2- or 3-component.
+        // Each component is parsed locale-tolerantly too, so "14:15:39,7" works on a comma locale.
         var parts = text.Split([':', ' '], StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length is < 2 or > 3) return false;
 
         bool negative = parts[0].StartsWith('-');
-        if (!double.TryParse(parts[0].TrimStart('+', '-'), NumberStyles.Float, CultureInfo.InvariantCulture, out var p0)) return false;
-        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var p1)) return false;
+        if (!NumericParseService.TryParse(parts[0].TrimStart('+', '-'), out var p0)) return false;
+        if (!NumericParseService.TryParse(parts[1], out var p1)) return false;
         double p2 = 0;
-        if (parts.Length == 3 && !double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out p2)) return false;
+        if (parts.Length == 3 && !NumericParseService.TryParse(parts[2], out p2)) return false;
 
         double magnitude = p0 + p1 / 60.0 + p2 / 3600.0;
         if (negative) magnitude = -magnitude;

@@ -90,8 +90,8 @@ public partial class PsfEngineSetupViewModel : ViewModelBase
         }
         catch (OperationCanceledException)
         {
-            Log("Cancelled.");
-            StatusHeadline = "Setup cancelled.";
+            Log("Canceled.");
+            StatusHeadline = "Setup canceled.";
         }
         catch (Exception ex)
         {

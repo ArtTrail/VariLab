@@ -1,14 +1,28 @@
-<UserControl xmlns="https://github.com/avaloniaui"
+﻿<UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:VariLab.ViewModels"
              xmlns:dg="using:Avalonia.Controls"
              x:DataType="vm:CompStarsViewModel"
+        xmlns:ctrl="using:VariLab.Views.Controls"
              x:Class="VariLab.Views.Tabs.CompStarsView">
 
     <DockPanel Margin="16">
 
         <StackPanel DockPanel.Dock="Top" Spacing="12">
-            <TextBlock Classes="h2" Text="Comp Star Selection"/>
+            <!-- Batch Process: shown while a Manual batch target is being configured. -->
+            <Border IsVisible="{Binding IsBatchConfiguring}" Background="#2e3b4e" BorderBrush="#88c0d0"
+                    BorderThickness="1" CornerRadius="4" Padding="12,8">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Text="{Binding BatchConfigText}" FontWeight="SemiBold" Foreground="#88c0d0" VerticalAlignment="Center"/>
+                    <Button Classes="primary" Content="Save Comps to Batch" Command="{Binding SaveCompsToBatchCommand}" IsEnabled="{Binding !IsRunning}"
+                            ToolTip.Tip="Saves this target's comps — including your Field Viewer edits and unticked comps — to the batch, and ticks Comps in the Batch window."/>
+                    <TextBlock Classes="hint" Text="then the Photometry tab → Save Photometry to Batch" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Comp Star Selection" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Comp Stars — how the comparison stars are chosen" HelpText="Run chooses an ensemble of comparison stars (Geoff Stone's method) on the first frame you haven't excluded:&#10;&#10;1. Gaia DR3 stars around the field, plus a deeper search close to the target to identify it.&#10;2. The AAVSO VSP comparison sequence (vetted stars, used first when available).&#10;3. Quality checks: RUWE (astrometric quality, tightened in tiers), Gaia variability flags, known variables in VSX, isolation from brighter neighbors, and a 5% frame-edge margin.&#10;4. Scoring: color and brightness close to the target, photometric quality, RUWE and closeness to the target.&#10;5. Magnitudes in your filter: VSP, then Gaia synthetic photometry (GSPC), then APASS, then a Gaia transform.&#10;6. A PSF check of each comp on the frame itself.&#10;&#10;The Target row shows the target measured the same way, for comparison (its magnitude is a Gaia estimate). In the comp list, uncheck a comp to leave it out of Photometry; red ✗ rows were rejected by the pipeline, with the reason.&#10;&#10;Field Viewer: the frames with the target, comps and alternate comps marked; frame scan and exclusion; Pick Target; Edit Comps; Play.&#10;&#10;A yellow warning means the target has a close Gaia neighbor; consider PSF Fit and treat the mean magnitude with caution."/>
+            </StackPanel>
             <TextBlock Classes="hint" TextWrapping="Wrap"
                        Text="Runs Gaia DR3 + AAVSO VSP + APASS DR9 + GSPC comp-star selection (Geoff Stone's method) against the first FITS frame in the input directory, using the target RA/Dec entered on the Data tab."/>
 
@@ -20,6 +34,8 @@
             <StackPanel Orientation="Horizontal" Spacing="10">
                 <Button Classes="primary" Content="Run" Command="{Binding RunCommand}" IsEnabled="{Binding CanRunNow}"/>
                 <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsEnabled="{Binding IsRunning}"/>
+                <Button Classes="toolbar" Content="Field Viewer" Command="{Binding OpenFieldViewerCommand}"
+                        ToolTip.Tip="See the comps on the image; click to include/exclude a comp, add a rejected candidate, or add any star as a manual comp."/>
                 <TextBlock Classes="hint" Text="{Binding Status}" VerticalAlignment="Center"/>
                 <TextBlock Classes="hint" Text="{Binding ElapsedText, StringFormat='Elapsed: {0}'}" VerticalAlignment="Center"
                            IsVisible="{Binding ElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
@@ -36,14 +52,57 @@
                        IsVisible="{Binding TargetNeighborWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
         </StackPanel>
 
-        <Border DockPanel.Dock="Bottom" Height="220" BorderBrush="{StaticResource BrushSep}" BorderThickness="1" Margin="0,0,0,8">
-            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
-                <TextBox x:Name="LogTextBox" Text="{Binding Log}" IsReadOnly="True" AcceptsReturn="True"
-                         FontFamily="Consolas,Courier New,monospace" FontSize="13"
-                         BorderThickness="0" Background="Transparent"/>
-            </ScrollViewer>
+        <!-- Pipeline Log: heading + log together in one framed box docked at the bottom.
+             (The heading row used to be a separate, un-docked child — a DockPanel docks those
+             LEFT by default, which squeezed the target row and comp list into a narrow strip.) -->
+        <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource BrushSep}" BorderThickness="1"
+                CornerRadius="4" Padding="10,6,10,8" Margin="0,12,0,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="8" Margin="0,0,0,6">
+                    <TextBlock Classes="h2" Text="Pipeline Log" VerticalAlignment="Center"/>
+                    <ctrl:HelpButton HelpTitle="Pipeline Log" HelpText="A step-by-step record of the last comp-star selection: catalog queries and how many stars each returned, the target's Gaia match and proper-motion correction, every quality filter and how many candidates it removed, the scoring table, magnitude sources, and the PSF check of each comp. Use it to see why a star was or wasn't chosen. It is also kept in the session log (Tools → Diagnostics)."/>
+                </StackPanel>
+                <ScrollViewer Height="220" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                    <TextBox x:Name="LogTextBox" Text="{Binding Log}" IsReadOnly="True" AcceptsReturn="True"
+                             FontFamily="Consolas,Courier New,monospace" FontSize="13"
+                             BorderThickness="0" Background="Transparent"/>
+                </ScrollViewer>
+            </DockPanel>
         </Border>
-        <TextBlock DockPanel.Dock="Bottom" Classes="h2" Text="Pipeline Log" Margin="0,12,0,4"/>
+
+        <!-- The target measured the same way as the comps, in the same columns (same fixed
+             widths) so its color, magnitude and SNR line up with the comp list below. Mag is
+             a Gaia G + BP-RP estimate in the observed band (the target varies; it's a guide). -->
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,10" IsVisible="{Binding HasTargetRow}">
+            <TextBlock Classes="h2" Text="Target (for comparison: Mag is a Gaia estimate in this band)" Margin="0,0,0,4"/>
+            <!-- MinHeight leaves room under the single row for the horizontal scroll bar, which
+                 otherwise widens over the row when hovered and hides it. -->
+            <dg:DataGrid ItemsSource="{Binding TargetRows}" AutoGenerateColumns="False" IsReadOnly="True"
+                         HeadersVisibility="Column" MinHeight="100">
+                <dg:DataGrid.Styles>
+                    <Style Selector="DataGridColumnHeader TextBlock">
+                        <Setter Property="FontSize" Value="16.5"/>
+                    </Style>
+                </dg:DataGrid.Styles>
+                <dg:DataGrid.Columns>
+                    <dg:DataGridTextColumn Header="" Width="44" Binding="{Binding StatusGlyph, Mode=OneWay}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Star"     Width="95"  Binding="{Binding Label, Mode=OneWay}"      FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Name"     Width="360" Binding="{Binding Name, Mode=OneWay}"       FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="X"        Width="70"  Binding="{Binding X, Mode=OneWay}"          FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Y"        Width="70"  Binding="{Binding Y, Mode=OneWay}"          FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Mag"      Width="80"  Binding="{Binding Mag, Mode=OneWay, StringFormat={}{0:F2}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Mag Src"  Width="125" Binding="{Binding MagSource, Mode=OneWay}"  FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Filter"   Width="95"  Binding="{Binding FilterBand, Mode=OneWay}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="FWHM px"  Width="115" Binding="{Binding FwhmPx, Mode=OneWay, StringFormat={}{0:F2}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="SNR"      Width="100"  Binding="{Binding Snr, Mode=OneWay, StringFormat={}{0:F2}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Source"   Width="115"  Binding="{Binding CatalogSource, Mode=OneWay}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Sep (arcsec)" Width="165" Binding="{Binding SepArcsec, Mode=OneWay, StringFormat={}{0:F2}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="BP-RP"    Width="105"  Binding="{Binding BpRp, Mode=OneWay, StringFormat={}{0:F4}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="RUWE"     Width="105"  Binding="{Binding Ruwe, Mode=OneWay, StringFormat={}{0:F4}}" FontSize="14.5"/>
+                    <dg:DataGridTextColumn Header="Note"     Width="*"   Binding="{Binding Reason, Mode=OneWay}"     FontSize="14.5"/>
+                </dg:DataGrid.Columns>
+            </dg:DataGrid>
+        </StackPanel>
 
         <TextBlock DockPanel.Dock="Top" Classes="h2" Text="Comp Stars (checked = selected — uncheck to exclude from Photometry, red ✗ = rejected by the pipeline)" Margin="0,0,0,4"/>
         <dg:DataGrid Margin="0,0,0,0" ItemsSource="{Binding Rows}" AutoGenerateColumns="False" IsReadOnly="True">
@@ -57,7 +116,7 @@
                      removing it from the list; unchecking excludes it from Photometry, checking
                      it back in restores it). Rejected rows: the original static "✗", unchanged
                      — those were already excluded by the pipeline itself, not user-toggleable. -->
-                <dg:DataGridTemplateColumn Header="">
+                <dg:DataGridTemplateColumn Header="" Width="44">
                     <dg:DataGridTemplateColumn.CellTemplate>
                         <DataTemplate x:DataType="vm:CompRow">
                             <Panel>
@@ -75,18 +134,19 @@
                      (same as WPF) regardless of the DataGrid's own IsReadOnly, and will otherwise
                      write the rendered, rounded display text back into the bound record — see
                      PhotometryView.axaml for the full story on this Avalonia/WPF DataGrid gotcha. -->
-                <dg:DataGridTextColumn Header="Comp"     Binding="{Binding Label, Mode=OneWay}"    FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="X"        Binding="{Binding X, Mode=OneWay}"        FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Y"        Binding="{Binding Y, Mode=OneWay}"        FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Mag"      Binding="{Binding Mag, Mode=OneWay, StringFormat={}{0:F2}}"      FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Mag Src"  Binding="{Binding MagSource, Mode=OneWay}" FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Filter"   Binding="{Binding FilterBand, Mode=OneWay}" FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="FWHM px"  Binding="{Binding FwhmPx, Mode=OneWay, StringFormat={}{0:F2}}"   FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="SNR"      Binding="{Binding Snr, Mode=OneWay, StringFormat={}{0:F2}}"      FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Source"   Binding="{Binding CatalogSource, Mode=OneWay}" FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="Sep (arcsec)"  Binding="{Binding SepArcsec, Mode=OneWay, StringFormat={}{0:F2}}" FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="BP-RP"    Binding="{Binding BpRp, Mode=OneWay, StringFormat={}{0:F4}}"     FontSize="14.5"/>
-                <dg:DataGridTextColumn Header="RUWE"     Binding="{Binding Ruwe, Mode=OneWay, StringFormat={}{0:F4}}"     FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Comp"     Binding="{Binding Label, Mode=OneWay}" Width="95"    FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Name"     Binding="{Binding Name, Mode=OneWay}" Width="360"     FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="X"        Binding="{Binding X, Mode=OneWay}" Width="70"        FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Y"        Binding="{Binding Y, Mode=OneWay}" Width="70"        FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Mag"      Binding="{Binding Mag, Mode=OneWay, StringFormat={}{0:F2}}" Width="80"      FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Mag Src"  Binding="{Binding MagSource, Mode=OneWay}" Width="125" FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Filter"   Binding="{Binding FilterBand, Mode=OneWay}" Width="95" FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="FWHM px"  Binding="{Binding FwhmPx, Mode=OneWay, StringFormat={}{0:F2}}" Width="115"   FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="SNR"      Binding="{Binding Snr, Mode=OneWay, StringFormat={}{0:F2}}" Width="100"      FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Source"   Binding="{Binding CatalogSource, Mode=OneWay}" Width="115" FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="Sep (arcsec)"  Binding="{Binding SepArcsec, Mode=OneWay, StringFormat={}{0:F2}}" Width="165" FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="BP-RP"    Binding="{Binding BpRp, Mode=OneWay, StringFormat={}{0:F4}}" Width="105"     FontSize="14.5"/>
+                <dg:DataGridTextColumn Header="RUWE"     Binding="{Binding Ruwe, Mode=OneWay, StringFormat={}{0:F4}}" Width="105"     FontSize="14.5"/>
                 <dg:DataGridTextColumn Header="Reason (if rejected)" Binding="{Binding Reason, Mode=OneWay}" Width="*" FontSize="14.5"/>
             </dg:DataGrid.Columns>
         </dg:DataGrid>

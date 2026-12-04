@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System;
+using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using VariLab.Services;
@@ -13,7 +14,9 @@ namespace VariLab.ViewModels;
 /// </summary>
 public partial class DataViewModel : ViewModelBase
 {
-    private readonly AppConfig _config = ConfigService.Load();
+    // Issue #42 — the single process-wide shared instance (NOT a private Load()'d copy), so a
+    // save here can't clobber a field another view-model just set. See ConfigService.Current.
+    private readonly AppConfig _config = ConfigService.Current;
 
     [ObservableProperty] private string _inputDirectory = "";
     [ObservableProperty] private string _outputDirectory = "";  // where VariLab_ResultsN export folders go
@@ -51,27 +54,34 @@ public partial class DataViewModel : ViewModelBase
         "RJ", "STB", "STHBN", "STHBW", "STU", "STV", "STY",
     ];
 
-    public DataViewModel()
+    public DataViewModel() : this(true) { }
+
+    /// <param name="autoDetectTarget">false for Batch Process's headless copy (see AutoDetectTarget).</param>
+    public DataViewModel(bool autoDetectTarget)
     {
+        AutoDetectTarget = autoDetectTarget;
         _aavsoObserverCode = _config.AavsoObserverCode;
+        _aavsoGroup = _config.AavsoGroup;
 
         // Restore the last-used Target Directory (via the property setter, not the backing
         // field, so it drives the same auto-fill/auto-detect as a fresh Browse… pick). This
         // also fires OnInputDirectoryChanged below, which — since OutputDirUserSet is still
-        // false at this point — sets OutputDirectory to match, exactly like a fresh session's
-        // auto-follow would.
+        // false at this point — defaults OutputDirectory to the PARENT of the Target Directory.
+        //
+        // The Output Directory always defaults to the Target Directory's parent each session; it
+        // is NOT restored from a previously-remembered value (that used to stick the output to a
+        // stale folder from an earlier session even after the Target Directory changed). Browsing
+        // to a different Output Directory still overrides it for the rest of the current session.
         if (!string.IsNullOrEmpty(_config.LastTargetDirectory))
             InputDirectory = _config.LastTargetDirectory;
+    }
 
-        // Now restore Output Directory's own independently-remembered value, if the user has
-        // ever explicitly browsed to one (BrowseOutputDirectory is the only place that saves
-        // this) — overriding whatever the auto-follow above just set, and marking it user-set
-        // so this session's own Target Directory changes don't silently overwrite it again.
-        if (!string.IsNullOrEmpty(_config.LastOutputDirectory))
-        {
-            OutputDirectory = _config.LastOutputDirectory;
-            OutputDirUserSet = true;
-        }
+    /// <summary>Issue #38 — optional AAVSO GROUP value (e.g. a campaign ID) for exported records.</summary>
+    [ObservableProperty] private string _aavsoGroup = "";
+    partial void OnAavsoGroupChanged(string value)
+    {
+        _config.AavsoGroup = value;
+        ConfigService.Save(_config);
     }
 
     partial void OnAavsoObserverCodeChanged(string value)
@@ -86,6 +96,16 @@ public partial class DataViewModel : ViewModelBase
     public System.Func<string, string?, Task<string?>>? FolderPickerFunc { get; set; }
 
     private string? _lastAutoDetectedDir;
+
+    // Issue #54 — non-empty when the selected input folder mixes more than one FILTER value
+    // (e.g. SG/SR/SI in one directory); shown as a warning banner on the Data tab. Empty means a
+    // single filter (or none detected). The pipeline still runs — this only surfaces that it
+    // would blend bands into one light curve instead of doing it silently.
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasMixedFilterWarning))]
+    private string _mixedFilterWarning = "";
+
+    public bool HasMixedFilterWarning => !string.IsNullOrEmpty(MixedFilterWarning);
 
     /// <summary>True once the user has explicitly browsed to an Output Directory — after that,
     /// changing the Target Directory no longer overwrites it. Mirrors TransitLab's
@@ -108,10 +128,10 @@ public partial class DataViewModel : ViewModelBase
         var path = await FolderPickerFunc("Select folder for VariLab's exported results", OutputDirectory);
         if (!string.IsNullOrEmpty(path))
         {
+            // Overrides the parent-of-Target default for the rest of this session only — not
+            // persisted, so the next session again defaults Output to the Target's parent.
             OutputDirectory = path;
             OutputDirUserSet = true;
-            _config.LastOutputDirectory = path;
-            ConfigService.Save(_config);
         }
     }
 
@@ -125,6 +145,55 @@ public partial class DataViewModel : ViewModelBase
     /// within the same field (e.g. a different variable in the same cluster).</summary>
     public event Action? TargetNameChanged;
 
+    // ── Target position epoch ─────────────────────────────────────────────────────────
+    // A target position is either a catalog position (epoch 2000.0: VSX/SIMBAD/NEA, or typed
+    // in) or one for the frames' own date (corrected for proper motion at Look Up, or picked on
+    // an image in the Field Viewer). Comp Stars must know which, or it applies the proper-motion
+    // correction to a position that already has it (a perfect pick of HD 189733 would land
+    // 6.7" off the other way). The epoch is tied to the exact RA/Dec text it was set with, so
+    // typing new coordinates, or anything else that rewrites them, reverts to 2000.0 by itself.
+    private (string Ra, string Dec, double Epoch, string Note)? _positionEpoch;
+
+    /// <summary>Epoch (decimal year) of the current Target RA/Dec: 2000.0 unless the position was
+    /// corrected at Look Up or picked on an image.</summary>
+    public double TargetEpoch =>
+        _positionEpoch is { } p && p.Ra == TargetRaText && p.Dec == TargetDecText ? p.Epoch : 2000.0;
+
+    /// <summary>Shown under the coordinates: what date the position is for and where it came from.</summary>
+    [ObservableProperty] private string _targetPositionNote = "";
+
+    /// <summary>Sets the target coordinates as a position for <paramref name="epoch"/> (the
+    /// frames' date). Used by the Field Viewer's Pick Target and by Look Up's correction.</summary>
+    public void SetTargetPosition(double ra, double dec, double epoch, string note)
+    {
+        var raS  = ra.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+        var decS = dec.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+        _positionEpoch = (raS, decS, epoch, note);
+        TargetRaText  = raS;
+        TargetDecText = decS;
+        UpdatePositionNote();
+    }
+
+    partial void OnTargetRaTextChanged(string value)  => UpdatePositionNote();
+    partial void OnTargetDecTextChanged(string value) => UpdatePositionNote();
+
+    private void UpdatePositionNote()
+    {
+        if (_positionEpoch is { } p && p.Ra == TargetRaText && p.Dec == TargetDecText)
+            TargetPositionNote = p.Note;
+        else
+            TargetPositionNote = string.IsNullOrWhiteSpace(TargetRaText) ? ""
+                : "Catalog position (epoch 2000). Comp Stars corrects it for the star's motion.";
+    }
+
+    /// <summary>The observation epoch of the first frame not excluded, or null.</summary>
+    public double? FramesEpoch()
+    {
+        if (string.IsNullOrWhiteSpace(InputDirectory)) return null;
+        var first = FrameExclusionService.FindIncludedFits(InputDirectory).FirstOrDefault();
+        return first is null ? null : GaiaCompService.ObsEpochFromFits(first);
+    }
+
     /// <summary>
     /// Reads the first FITS file's header for OBJECT (→ Target Name, planet-letter suffix
     /// stripped) and FILTER, then automatically looks up RA/Dec once a name is filled in.
@@ -135,13 +204,18 @@ public partial class DataViewModel : ViewModelBase
     {
         InputDirectoryChanged?.Invoke();
 
+        // Issue #41 — default to the PARENT of the Target Directory (e.g. "...\aligned" for a
+        // Target Directory of "...\aligned\pipelineout"), not the Target Directory itself:
+        // results naturally belong next to the data being processed, one level up from the raw
+        // frames. Falls back to the Target Directory unchanged if it has no parent (a drive
+        // root) or the path can't be parsed.
         if (!OutputDirUserSet)
-            OutputDirectory = value;
+            OutputDirectory = ParentDirectoryOrSelf(value);
 
         _config.LastTargetDirectory = value;
         ConfigService.Save(_config);
 
-        if (value == _lastAutoDetectedDir) return;
+        if (value == _lastAutoDetectedDir || !AutoDetectTarget) return;
 
         var fitsPath = FitsHeaderService.FindFirstFits(value);
         if (fitsPath is null) return;
@@ -150,8 +224,60 @@ public partial class DataViewModel : ViewModelBase
         _ = AutoDetectFromFitsAsync(fitsPath);
     }
 
+    /// <summary>The name written to the AAVSO report's NAME field. WebObs accepts only names VSX
+    /// knows as the star's own name, so when Look Up resolves the target in VSX this is VSX's name
+    /// (e.g. HD 189733 → "V0452 Vul"); otherwise it's the name as typed.</summary>
+    public string AavsoName => string.IsNullOrWhiteSpace(_vsxName) ? TargetName : _vsxName;
+    private string? _vsxName;
+
+    /// <summary>false for Batch Process's own (headless) Data tab: choosing the frames folder must
+    /// not fill in Target Name from the OBJECT header and look it up — that background lookup could
+    /// finish after the batch's first target was looked up and overwrite it.</summary>
+    public bool AutoDetectTarget { get; set; } = true;
+
+    // ── Batch Process (Manual mode) ──────────────────────────────────────────────────────
+    /// <summary>Data tab's Batch Process switch: hides the single Target Name / RA / Dec and
+    /// shows the batch target list instead.</summary>
+    [ObservableProperty] private bool _isBatchMode;
+
+    /// <summary>The batch coordinator (target list, Setup Batch), set by MainWindowViewModel.</summary>
+    public BatchViewModel Batch { get; set; } = null!;
+
+    public BatchSetupService.TargetSnapshot TakeTargetSnapshot() => new()
+    {
+        Name = TargetName, RaText = TargetRaText, DecText = TargetDecText,
+        Epoch = TargetEpoch, PositionNote = TargetPositionNote, VsxName = _vsxName,
+    };
+
+    /// <summary>Puts a saved batch target back on the Data tab (name, position and its epoch,
+    /// VSX name for the AAVSO report) without a new lookup. Setting the name clears the
+    /// downstream tabs, exactly as typing a new name does.</summary>
+    public void ApplyTargetSnapshot(BatchSetupService.TargetSnapshot t)
+    {
+        TargetName = t.Name;
+        if (CoordinateParser.TryParseRa(t.RaText, out var ra) && CoordinateParser.TryParseDec(t.DecText, out var dec)
+            && Math.Abs(t.Epoch - 2000.0) > 1e-6)
+        {
+            _positionEpoch = (t.RaText, t.DecText, t.Epoch, t.PositionNote);
+            TargetRaText = t.RaText;
+            TargetDecText = t.DecText;
+            UpdatePositionNote();
+        }
+        else
+        {
+            _positionEpoch = null;
+            TargetRaText = t.RaText;
+            TargetDecText = t.DecText;
+        }
+        _vsxName = t.VsxName;
+        TargetResolved = true;
+        LookupFailed = false;
+        Status = $"✓  {t.Name}: position from the batch setup (RA={t.RaText}, Dec={t.DecText})";
+    }
+
     partial void OnTargetNameChanged(string value)
     {
+        _vsxName = null;
         TargetResolved = false;
         LookupFailed   = false;
         TargetNameChanged?.Invoke();
@@ -175,6 +301,25 @@ public partial class DataViewModel : ViewModelBase
         if (!string.IsNullOrWhiteSpace(filter))
             FilterCode = MatchFilterOption(filter);
 
+        // Issue #54 — a folder that mixes photometric bands (e.g. SG/SR/SI) would otherwise be
+        // silently combined into one meaningless multi-band light curve. Scan every frame's
+        // FILTER header (header-only reads, off the UI thread) and surface a warning; the run is
+        // still allowed (the user may have a reason), just no longer silent.
+        var dir = InputDirectory;
+        var distinctFilters = await Task.Run(() => FitsHeaderService.GetDistinctFilters(dir));
+        if (distinctFilters.Count > 1)
+        {
+            MixedFilterWarning = $"⚠  This folder mixes {distinctFilters.Count} filters " +
+                $"({string.Join(", ", distinctFilters)}). VariLab combines every FITS in the folder " +
+                $"into one light curve — process one filter per folder, or the bands will blend.";
+            SessionLogService.Write($"[Data] Mixed-filter folder ({distinctFilters.Count}): " +
+                $"{string.Join(", ", distinctFilters)} — bands will blend if run as-is (#54).");
+        }
+        else
+        {
+            MixedFilterWarning = "";
+        }
+
         var obj = hdr.Get("OBJECT");
         if (!string.IsNullOrWhiteSpace(obj))
         {
@@ -183,10 +328,56 @@ public partial class DataViewModel : ViewModelBase
         }
     }
 
+    /// <summary>A star name reduced for comparing spellings: lower case, no spaces/underscores/
+    /// hyphens, and no leading zeros in number runs ("V 0921 Peg" and "v921peg" → "v921peg").</summary>
+    private static string NormalizeStarName(string name)
+    {
+        var s = Regex.Replace(name.ToLowerInvariant(), @"[\s_\-]+", "");
+        return Regex.Replace(s, @"(?<!\d)0+(?=\d)", "");
+    }
+
     /// <summary>Strips a trailing single lowercase planet-letter designator, e.g. "KELT-8 b" → "KELT-8",
     /// "TOI-4463 A b" → "TOI-4463 A" (the uppercase host-star component letter is kept).</summary>
     private static string StripPlanetSuffix(string name)
         => Regex.Replace(name.Trim(), @"\s+[a-z]$", "");
+
+    /// <summary>Issue #41 — the directory one level up from <paramref name="path"/>, or
+    /// <paramref name="path"/> itself if it has no parent (a drive root) or isn't parseable.
+    /// Trims a trailing separator first so "...\pipelineout\" resolves to "...\aligned", not
+    /// back to "...\pipelineout" (Directory.GetParent treats a trailing separator as "already
+    /// at this directory, no further to go").</summary>
+    private static string ParentDirectoryOrSelf(string path)
+    {
+        try
+        {
+            var trimmed = path.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+            // Directory.GetParent("C:") is a .NET quirk: a bare "drive:" with no separator is
+            // treated as a relative reference to that drive's OWN current directory, not the
+            // root — so trimming "C:\" down to "C:" would silently return something unrelated
+            // (e.g. the process's working directory) instead of null/the root. Keep one
+            // separator for a bare drive root.
+            if (Regex.IsMatch(trimmed, @"^[A-Za-z]:$"))
+                trimmed += System.IO.Path.DirectorySeparatorChar;
+            var parent = System.IO.Directory.GetParent(trimmed);
+            return parent?.FullName ?? path;
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    /// <summary>The filter code and target name a frame's FILTER / OBJECT headers give (as the Data
+    /// tab fills them in) — used by the Automator.</summary>
+    public static (string Filter, string Target) FromFitsHeader(string fitsPath)
+    {
+        var dv = new DataViewModel(autoDetectTarget: false);
+        var h = FitsHeaderService.Read(fitsPath);
+        var f = h.Get("FILTER");
+        var o = h.Get("OBJECT");
+        return (string.IsNullOrWhiteSpace(f) ? "" : dv.MatchFilterOption(f.Trim()),
+                string.IsNullOrWhiteSpace(o) ? "" : StripPlanetSuffix(o));
+    }
 
     private string MatchFilterOption(string headerFilter)
     {
@@ -225,12 +416,75 @@ public partial class DataViewModel : ViewModelBase
                 return;
             }
 
-            TargetRaText  = result.Ra.ToString("F6");
-            TargetDecText = result.Dec.ToString("F6");
+            // Use VSX's official spelling when the typed name is just a variant of it ("V 0921 Peg",
+            // "v921 peg" → "V0921 Peg"), so the AAVSO report's NAME is one WebObs recognizes. A
+            // genuinely different name (an alias such as HD 189733 → V0452 Vul) is left as typed.
+            // Renaming fires OnTargetNameChanged (clears stale results), so it's done before
+            // TargetResolved is set below.
+            if (result.Source.Contains("VSX", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(result.MatchedName) &&
+                result.MatchedName != TargetName &&
+                NormalizeStarName(result.MatchedName) == NormalizeStarName(TargetName))
+            {
+                SessionLogService.Write($"[Data] Target name '{TargetName}' → VSX spelling '{result.MatchedName}'");
+                TargetName = result.MatchedName;
+            }
+
+            // An alias (HD 189733) is kept as the display/file name, but the AAVSO report uses VSX's
+            // name (V0452 Vul): WebObs rejects a name it has no AUID for.
+            if (result.Source.Contains("VSX", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(result.MatchedName))
+            {
+                _vsxName = result.MatchedName.Trim();
+                if (_vsxName != TargetName)
+                    SessionLogService.Write($"[Data] Target '{TargetName}' is '{_vsxName}' in VSX; the AAVSO report will use '{_vsxName}'");
+            }
+
+            _positionEpoch = null;
+            TargetRaText  = result.Ra.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+            TargetDecText = result.Dec.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
             TargetResolved = true;
             LookupFailed   = false;
-            Status = $"✓  Resolved via {result.Source} as '{result.MatchedName}'  " +
-                      $"(RA={result.Ra:F6}, Dec={result.Dec:F6})";
+            string resolved = $"✓  Resolved via {result.Source} as '{result.MatchedName}'  " +
+                              $"(RA={result.Ra:F6}, Dec={result.Dec:F6})";
+            Status = resolved;
+
+            // Move the catalog position (epoch 2000) to the frames' date with the star's Gaia
+            // proper motion, so the Field Viewer and Comp Stars start on the star itself. Needs
+            // the frames (for their date); without them, or if Gaia doesn't answer, the position
+            // stays at epoch 2000 and Comp Stars applies the correction as before.
+            var framesEpoch = await Task.Run(FramesEpoch);
+            if (framesEpoch is { } toEpoch)
+            {
+                Status = resolved + "  ⟳ checking the star's motion (Gaia)…";
+                try
+                {
+                    using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(60));
+                    var corr = await GaiaCompService.CorrectTargetPositionAsync(result.Ra, result.Dec, 2000.0, toEpoch, cts.Token);
+                    if (corr is null)
+                    {
+                        Status = resolved;
+                        SessionLogService.Write($"[Data] Proper-motion check: no Gaia match within 30\" of {result.Ra:F6} {result.Dec:F6} — position left at epoch 2000");
+                    }
+                    else
+                    {
+                        string note = corr.ShiftArcsec >= 0.05
+                            ? $"Position for {toEpoch:F2} (the frames' date): moved {corr.ShiftArcsec:F1}\" from the catalog position for the star's proper motion."
+                            : $"Position for {toEpoch:F2} (the frames' date); the star's proper motion is negligible.";
+                        SetTargetPosition(corr.Ra, corr.Dec, toEpoch, note);
+                        Status = corr.ShiftArcsec >= 0.05
+                            ? resolved + $"  — corrected {corr.ShiftArcsec:F1}\" for proper motion"
+                            : resolved;
+                        SessionLogService.Write($"[Data] Proper-motion correction at Look Up: epoch 2000.0 → {toEpoch:F2}, " +
+                            $"shift {corr.ShiftArcsec:F2}\" → RA={corr.Ra:F6} Dec={corr.Dec:F6} (Gaia G={corr.GMag:F2})");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Status = resolved + "  (proper-motion check unavailable — Comp Stars will apply it)";
+                    SessionLogService.Write($"[Data] Proper-motion check failed: {ex.Message} — position left at epoch 2000");
+                }
+            }
         }
         finally
         {

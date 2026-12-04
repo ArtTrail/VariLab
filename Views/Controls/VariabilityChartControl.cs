@@ -50,9 +50,25 @@ public class VariabilityChartControl : Control
     /// <summary>Optional vertical marker line (e.g. best period on a periodogram).</summary>
     public static readonly StyledProperty<double?> MarkerXProperty =
         AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(MarkerX));
+    /// <summary>Optional second vertical marker (e.g. −f_B beside +f_B on the Blazhko spectrum).</summary>
+    public static readonly StyledProperty<double?> MarkerX2Property =
+        AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(MarkerX2));
+    public double? MarkerX2 { get => GetValue(MarkerX2Property); set => SetValue(MarkerX2Property, value); }
+
+    /// <summary>Issue #65 — optional second series drawn as a connected line OVER the scatter
+    /// (the Fourier model on a phase-folded plot). Null = no overlay (existing single-series
+    /// exports unchanged). Shares the axes and is included in the auto-ranged extent.</summary>
+    public static readonly StyledProperty<IReadOnlyList<PlotPoint>?> OverlayPointsProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, IReadOnlyList<PlotPoint>?>(nameof(OverlayPoints));
+
+    public static readonly StyledProperty<string> OverlayColorProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, string>(nameof(OverlayColor), "#dc143c"); // crimson
+
+    public IReadOnlyList<PlotPoint>? OverlayPoints { get => GetValue(OverlayPointsProperty); set => SetValue(OverlayPointsProperty, value); }
+    public string OverlayColor                     { get => GetValue(OverlayColorProperty); set => SetValue(OverlayColorProperty, value); }
 
     /// <summary>Parallel to <see cref="Points"/>: true marks a point as excluded (drawn muted
-    /// grey instead of tomato).</summary>
+    /// gray instead of tomato).</summary>
     public static readonly StyledProperty<IReadOnlyList<bool>?> ExcludedProperty =
         AvaloniaProperty.Register<VariabilityChartControl, IReadOnlyList<bool>?>(nameof(Excluded));
 
@@ -67,6 +83,24 @@ public class VariabilityChartControl : Control
     /// at top).</summary>
     public static readonly StyledProperty<bool> InvertYProperty =
         AvaloniaProperty.Register<VariabilityChartControl, bool>(nameof(InvertY));
+
+    /// <summary>Issue #45 — optional explicit axis bounds, overriding the usual auto-scale from
+    /// <see cref="Points"/>. Set all four to render two related plots (e.g. Aperture vs. PSF Fit
+    /// for the same target/night) on identical axes for a fair visual comparison; leave unset
+    /// (null) for the original per-plot auto-scale behavior.</summary>
+    public static readonly StyledProperty<double?> FixedXMinProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(FixedXMin));
+    public static readonly StyledProperty<double?> FixedXMaxProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(FixedXMax));
+    public static readonly StyledProperty<double?> FixedYMinProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(FixedYMin));
+    public static readonly StyledProperty<double?> FixedYMaxProperty =
+        AvaloniaProperty.Register<VariabilityChartControl, double?>(nameof(FixedYMax));
+
+    public double? FixedXMin { get => GetValue(FixedXMinProperty); set => SetValue(FixedXMinProperty, value); }
+    public double? FixedXMax { get => GetValue(FixedXMaxProperty); set => SetValue(FixedXMaxProperty, value); }
+    public double? FixedYMin { get => GetValue(FixedYMinProperty); set => SetValue(FixedYMinProperty, value); }
+    public double? FixedYMax { get => GetValue(FixedYMaxProperty); set => SetValue(FixedYMaxProperty, value); }
 
     public IReadOnlyList<PlotPoint>? Points  { get => GetValue(PointsProperty);  set => SetValue(PointsProperty, value); }
     public IReadOnlyList<double>?    YErrors { get => GetValue(YErrorsProperty); set => SetValue(YErrorsProperty, value); }
@@ -88,14 +122,39 @@ public class VariabilityChartControl : Control
     static VariabilityChartControl()
     {
         AffectsRender<VariabilityChartControl>(PointsProperty, YErrorsProperty, TitleProperty, SubtitleProperty, XLabelProperty, YLabelProperty,
-                                                DrawLineProperty, MarkerXProperty, ExcludedProperty, InvertYProperty);
+                                                DrawLineProperty, MarkerXProperty, MarkerX2Property, ExcludedProperty, InvertYProperty,
+                                                FixedXMinProperty, FixedXMaxProperty, FixedYMinProperty, FixedYMaxProperty,
+                                                OverlayPointsProperty, OverlayColorProperty);
+    }
+
+    /// <summary>The auto-scaled, padded axis range this control would use for the given data —
+    /// exactly the computation <see cref="Render"/> falls back to when no Fixed* range is set.
+    /// Exposed so a caller (issue #45) can compute two plots' own ranges, union them, and feed
+    /// the result back in via <see cref="FixedXMin"/>/etc. to render both on matching axes.</summary>
+    public static (double XMin, double XMax, double YMin, double YMax) ComputeAutoRange(
+        IReadOnlyList<PlotPoint> pts, IReadOnlyList<double>? yErr)
+    {
+        double xMin = pts.Min(p => p.X), xMax = pts.Max(p => p.X);
+        double yMin = pts.Min(p => p.Y), yMax = pts.Max(p => p.Y);
+        if (yErr is { Count: > 0 })
+        {
+            for (int i = 0; i < pts.Count && i < yErr.Count; i++)
+            {
+                yMin = Math.Min(yMin, pts[i].Y - yErr[i]);
+                yMax = Math.Max(yMax, pts[i].Y + yErr[i]);
+            }
+        }
+        if (xMax - xMin < 1e-12) { xMin -= 0.5; xMax += 0.5; }
+        if (yMax - yMin < 1e-12) { yMin -= 0.5; yMax += 0.5; }
+        double xPad = (xMax - xMin) * 0.04, yPad = (yMax - yMin) * 0.08;
+        return (xMin - xPad, xMax + xPad, yMin - yPad, yMax + yPad);
     }
 
     private static readonly IBrush _bgBrush       = Brushes.White;
     private static readonly IBrush _blackBrush    = Brushes.Black;
     private static readonly IBrush _gridBrush     = new SolidColorBrush(Color.Parse("#b0b0b0"));
     private static readonly IBrush _pointBrush    = new SolidColorBrush(Color.Parse("#ff6347")); // tomato
-    private static readonly IBrush _excludedBrush = new SolidColorBrush(Color.Parse("#a0a0a0")); // muted grey
+    private static readonly IBrush _excludedBrush = new SolidColorBrush(Color.Parse("#a0a0a0")); // muted gray
     private static readonly IBrush _emptyBrush    = new SolidColorBrush(Color.Parse("#888888"));
     private static readonly IBrush _markerBrush   = new SolidColorBrush(Color.Parse("#4682b4")); // steelblue
     private static readonly IBrush _dragBrush     = new SolidColorBrush(Color.Parse("#4682b4"), 0.18); // translucent steelblue
@@ -173,21 +232,24 @@ public class VariabilityChartControl : Control
 
         var yErr = YErrors;
         var excl = Excluded;
-        double xMin = pts.Min(p => p.X), xMax = pts.Max(p => p.X);
-        double yMin = pts.Min(p => p.Y), yMax = pts.Max(p => p.Y);
-        if (yErr is { Count: > 0 })
+        double xMin, xMax, yMin, yMax;
+        if (FixedXMin is { } fxn && FixedXMax is { } fxx && FixedYMin is { } fyn && FixedYMax is { } fyx)
         {
-            for (int i = 0; i < pts.Count && i < yErr.Count; i++)
+            // Issue #45 — an explicit shared range (already padded by whoever computed it, e.g.
+            // the union of this run's own auto-scale and a sibling mode's), so two related plots
+            // can be compared on identical axes. Used as-is, no additional auto-scale/padding.
+            xMin = fxn; xMax = fxx; yMin = fyn; yMax = fyx;
+        }
+        else
+        {
+            (xMin, xMax, yMin, yMax) = ComputeAutoRange(pts, yErr);
+            // Keep the model overlay inside the frame (issue #65) — extend the auto range to it.
+            if (OverlayPoints is { Count: > 0 } ov)
             {
-                yMin = Math.Min(yMin, pts[i].Y - yErr[i]);
-                yMax = Math.Max(yMax, pts[i].Y + yErr[i]);
+                xMin = Math.Min(xMin, ov.Min(p => p.X)); xMax = Math.Max(xMax, ov.Max(p => p.X));
+                yMin = Math.Min(yMin, ov.Min(p => p.Y)); yMax = Math.Max(yMax, ov.Max(p => p.Y));
             }
         }
-        if (xMax - xMin < 1e-12) { xMin -= 0.5; xMax += 0.5; }
-        if (yMax - yMin < 1e-12) { yMin -= 0.5; yMax += 0.5; }
-        double xPad = (xMax - xMin) * 0.04, yPad = (yMax - yMin) * 0.08;
-        xMin -= xPad; xMax += xPad;
-        yMin -= yPad; yMax += yPad;
 
         // ── X-axis offset notation (matplotlib-style): subtract the integer part
         // of xMin so tick labels show only the small varying remainder, with the
@@ -239,25 +301,31 @@ public class VariabilityChartControl : Control
 
         // ── Y gridlines / ticks / labels ───────────────────────────────────
         double yStep = NiceStep(yMax - yMin, 6);
+        // At least 2 decimals (unchanged for magnitudes), more when the tick step is finer —
+        // e.g. an O−C plot spanning a few thousandths of a day.
+        string TickFmt(double step) => "F" + Math.Clamp((int)Math.Ceiling(-Math.Log10(step) - 1e-9), 2, 6);
+        string yFmt = TickFmt(yStep);
         for (double yv = Math.Ceiling(yMin / yStep) * yStep; yv <= yMax + 1e-9; yv += yStep)
         {
             double gy = YToPx(yv);
             if (gy < mT - 1 || gy > mT + plotH + 1) continue;
             ctx.DrawLine(_gridPen, new Point(mL, gy), new Point(mL + plotW, gy));
             ctx.DrawLine(_tickPen, new Point(mL - 4, gy), new Point(mL, gy));
-            var ft = MakeText(yv.ToString("0.00"), 11, _blackBrush);
+            var ft = MakeText((Math.Abs(yv) < yStep * 1e-6 ? 0 : yv).ToString(yFmt), 11, _blackBrush);
             ctx.DrawText(ft, new Point(mL - ft.Width - 8, gy - ft.Height / 2));
         }
 
         // ── X gridlines / ticks / labels ───────────────────────────────────
         double xStep = NiceStep(xMax - xMin, 8);
+        string xFmt = TickFmt(xStep);
         for (double xv = Math.Ceiling((xMin - xOffset) / xStep) * xStep + xOffset; xv <= xMax + 1e-9; xv += xStep)
         {
             double gx = XToPx(xv);
             if (gx < mL - 1 || gx > mL + plotW + 1) continue;
             ctx.DrawLine(_gridPen, new Point(gx, mT), new Point(gx, mT + plotH));
             ctx.DrawLine(_tickPen, new Point(gx, mT + plotH), new Point(gx, mT + plotH + 4));
-            var ft = MakeText((xv - xOffset).ToString("0.00"), 11, _blackBrush);
+            double xl = xv - xOffset;
+            var ft = MakeText((Math.Abs(xl) < xStep * 1e-6 ? 0 : xl).ToString(xFmt), 11, _blackBrush);
             ctx.DrawText(ft, new Point(gx - ft.Width / 2, mT + plotH + 6));
         }
 
@@ -284,11 +352,12 @@ public class VariabilityChartControl : Control
         }
 
         // ── Marker (e.g. best period on a periodogram) ─────────────────────
-        if (MarkerX is { } mx && mx >= xMin && mx <= xMax)
-        {
-            double gx = XToPx(mx);
-            ctx.DrawLine(_markerPen, new Point(gx, mT), new Point(gx, mT + plotH));
-        }
+        foreach (var mk in new[] { MarkerX, MarkerX2 })
+            if (mk is { } mx && mx >= xMin && mx <= xMax)
+            {
+                double gx = XToPx(mx);
+                ctx.DrawLine(_markerPen, new Point(gx, mT), new Point(gx, mT + plotH));
+            }
 
         // ── Data (same YToPx transform as the gridlines above) ─────────────
         if (DrawLine)
@@ -325,6 +394,27 @@ public class VariabilityChartControl : Control
             }
         }
 
+        // ── Model overlay line (issue #65) — drawn over the scatter ────────
+        if (OverlayPoints is { Count: > 1 } overlay)
+        {
+            IBrush ovBrush;
+            try { ovBrush = new SolidColorBrush(Color.Parse(OverlayColor)); }
+            catch { ovBrush = _markerBrush; }
+            var ovPen = new Pen(ovBrush, 2.2);
+            var geom = new StreamGeometry();
+            using (var sgc = geom.Open())
+            {
+                bool first = true;
+                foreach (var p in overlay.OrderBy(p => p.X))
+                {
+                    var pt = new Point(XToPx(p.X), YToPx(p.Y));
+                    if (first) { sgc.BeginFigure(pt, false); first = false; }
+                    else sgc.LineTo(pt);
+                }
+            }
+            ctx.DrawGeometry(null, ovPen, geom);
+        }
+
         // ── Active drag-selection overlay (drawn last, on top of data) ─────
         if (_isDragging)
         {
@@ -355,7 +445,11 @@ public class VariabilityChartControl : Control
         return $"+{mantissa.ToString("0.000000", CultureInfo.InvariantCulture)}e{power}";
     }
 
+    /// <summary>All text on the exported PNG plots (titles, subtitles, axis + tick labels) is drawn
+    /// through here, so one scale factor adjusts every label's size uniformly. 1.10 = +10%.</summary>
+    private const double FontScale = 1.10;
+
     private static FormattedText MakeText(string text, double size, IBrush brush)
         => new(text, CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
-               new Typeface("Arial"), size, brush);
+               new Typeface("Arial"), size * FontScale, brush);
 }

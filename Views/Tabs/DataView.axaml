@@ -2,12 +2,16 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:VariLab.ViewModels"
              x:DataType="vm:DataViewModel"
+        xmlns:ctrl="using:VariLab.Views.Controls"
              x:Class="VariLab.Views.Tabs.DataView">
 
     <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="16" Spacing="12" MaxWidth="820" HorizontalAlignment="Left">
 
-            <TextBlock Classes="h2" Text="Input"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Input" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Data tab — Input" HelpText="Target Directory: the folder of calibrated, plate-solved FITS frames to process. One target, one filter and one night per folder is typical.&#10;&#10;When you choose it, VariLab reads the first frame's OBJECT and FILTER headers to fill in Target Name and Filter, then looks up the target's coordinates. If the folder mixes filters a warning appears, because every frame in the folder goes into one light curve.&#10;&#10;Output Directory: where each run's VariLab_Results folder (AAVSO report, plots, Excel report) is written. It defaults to the folder above the Target Directory each session; Browse to pick another."/>
+            </StackPanel>
             <TextBlock Classes="hint" TextWrapping="Wrap"
                        Text="Point to a folder of pre-calibrated, plate-solved FITS frames (no calibration or frame registration is performed here — WCS is trusted as-is). The first file's header is read automatically to fill in Target Name and Filter below, and RA/Dec is looked up right after."/>
 
@@ -22,21 +26,57 @@
                          ToolTip.Tip="{Binding OutputDirectory}"/>
                 <Button Grid.Row="1" Grid.Column="2" Classes="toolbar" Content="Browse…" Command="{Binding BrowseOutputDirectoryCommand}"/>
             </Grid>
+
+            <!-- Issue #54: warn when the input folder mixes photometric bands -->
+            <Border IsVisible="{Binding HasMixedFilterWarning}"
+                    Background="#3d2b00" BorderBrush="#d08770" BorderThickness="1"
+                    CornerRadius="4" Padding="10,8" Margin="0,4,0,0">
+                <TextBlock Classes="warn" TextWrapping="Wrap" Text="{Binding MixedFilterWarning}"/>
+            </Border>
+
             <TextBlock Classes="hint" TextWrapping="Wrap" Margin="0,4,0,0"
-                       Text="Where VariLab's numbered VariLab_ResultsN export folders (AAVSO .txt, Stellar Variability .png, Excel report) are saved. Defaults to match Target Directory whenever it changes — browse to a different folder here to save exports somewhere else instead; once you do, it stops following Target Directory."/>
+                       Text="Where VariLab's numbered VariLab_ResultsN export folders (AAVSO .txt, Stellar Variability .png, Excel report) are saved. Defaults to the parent of the Target Directory whenever it changes — browse to a different folder here to save exports somewhere else instead; once you do, it stops following the Target Directory for this session."/>
 
-            <TextBlock Classes="h2" Text="Target" Margin="0,16,0,0"/>
+            <!-- Batch Process: swaps the single Target Name / RA / Dec for a list of targets. -->
+            <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,16,0,0">
+                <ToggleSwitch IsChecked="{Binding IsBatchMode}" OnContent="Batch Process" OffContent="Batch Process"
+                              ToolTip.Tip="On: enter a list of targets to process one after another (Setup Batch). Off: one target at a time."/>
+                <ctrl:HelpButton HelpTitle="Batch Process" HelpText="Switch on to process several targets on the same frames, one after another.&#10;&#10;Type the target names (one per line) or Import from File (CSV / XLSX column), then click Setup Batch. The Batch window lists them; set each target's Mode:&#10;• Auto — selected and measured automatically.&#10;• Manual — select it and click Configure Target to set up its comps (Comp Stars tab, Field Viewer) and photometry (Photometry tab) by hand, saving each to the batch.&#10;&#10;Every target uses this tab's Target Directory, Output Directory (a results subfolder per target), Filter and AAVSO Observer Code."/>
+            </StackPanel>
 
-            <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="0,8,0,0">
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Target Name:" VerticalAlignment="Center" Margin="0,4,10,4"/>
-                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding TargetName}" Margin="0,4,8,4" Watermark="star designation, e.g. V0338 Cen — used in AAVSO export"/>
-                <Button Grid.Row="0" Grid.Column="2" Classes="toolbar" Content="Look Up RA/Dec" Command="{Binding LookUpCoordinatesCommand}" IsEnabled="{Binding !IsLookingUp}"/>
+            <StackPanel Spacing="8" IsVisible="{Binding IsBatchMode}">
+                <TextBlock Classes="h2" Text="Batch targets"/>
+                <TextBox Text="{Binding Batch.TargetsText}" AcceptsReturn="True" Height="130"
+                         Watermark="One target name per line, as it would be typed into Target Name (e.g. &quot;V1585 Cen&quot;)"/>
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button Classes="toolbar" Content="Import from File" Command="{Binding Batch.ImportFromFileCommand}"
+                            ToolTip.Tip="Fill the list from a column of a CSV or XLSX file."/>
+                    <ComboBox ItemsSource="{Binding Batch.ImportedColumns}" SelectedItem="{Binding Batch.SelectedImportColumn}"
+                              IsVisible="{Binding Batch.ImportedColumns.Count}" MinWidth="140"/>
+                    <Button Classes="toolbar" Content="Use column" Command="{Binding Batch.UseImportedColumnCommand}"
+                            IsVisible="{Binding Batch.ImportedColumns.Count}"/>
+                    <Button Classes="primary" Content="Setup Batch" Command="{Binding Batch.SetupBatchCommand}"
+                            ToolTip.Tip="Opens the Batch window with these targets, where each is set to Auto or Manual and Manual targets are configured."/>
+                </StackPanel>
+                <TextBlock Classes="hint" Text="{Binding Batch.ListStatus}" TextWrapping="Wrap"
+                           IsVisible="{Binding Batch.ListStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
 
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Target RA:" VerticalAlignment="Center" Margin="0,4,10,4"/>
-                <TextBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TargetRaText}" Margin="0,4,0,4" Watermark="decimal degrees (213.9153) or HH:MM:SS (14:15:39.7)"/>
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                <TextBlock Classes="h2" Text="Target" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Data tab — Target" HelpText="Target Name: the star's designation, used for the lookup and in the AAVSO report.&#10;&#10;Look Up RA/Dec: tries AAVSO VSX, then the NASA Exoplanet Archive, then SIMBAD. If VSX knows the star under the same name spelled differently (e.g. &quot;V 0921 Peg&quot;), the name is corrected to VSX's spelling. With frames loaded, the position is also moved to the frames' date using the star's Gaia proper motion; the note under the coordinates says what date the position is for.&#10;&#10;Target RA / Dec: decimal degrees or sexagesimal (HH:MM:SS, ±DD:MM:SS); a decimal comma is accepted. Typed coordinates are treated as a catalog position (epoch 2000).&#10;&#10;To set the target by clicking it on the image, use Pick Target in the Field Viewer on the Comp Stars tab.&#10;&#10;Filter: the band of the frames (from the FILTER header). AAVSO Observer Code and AAVSO GROUP are written into the AAVSO report."/>
+            </StackPanel>
 
-                <TextBlock Grid.Row="2" Grid.Column="0" Text="Target Dec:" VerticalAlignment="Center" Margin="0,4,10,4"/>
-                <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TargetDecText}" Margin="0,4,0,4" Watermark="decimal degrees (-47.4795) or +DD:MM:SS (-47:28:46)"/>
+            <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" Margin="0,8,0,0">
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Target Name:" VerticalAlignment="Center" Margin="0,4,10,4" IsVisible="{Binding !IsBatchMode}"/>
+                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding TargetName}" Margin="0,4,8,4" Watermark="star designation, e.g. V0338 Cen — used in AAVSO export" IsVisible="{Binding !IsBatchMode}"/>
+                <Button Grid.Row="0" Grid.Column="2" Classes="toolbar" Content="Look Up RA/Dec" Command="{Binding LookUpCoordinatesCommand}" IsEnabled="{Binding !IsLookingUp}" IsVisible="{Binding !IsBatchMode}"/>
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Target RA:" VerticalAlignment="Center" Margin="0,4,10,4" IsVisible="{Binding !IsBatchMode}"/>
+                <TextBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TargetRaText}" Margin="0,4,0,4" Watermark="decimal degrees (213.9153) or HH:MM:SS (14:15:39.7)" IsVisible="{Binding !IsBatchMode}"/>
+
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Target Dec:" VerticalAlignment="Center" Margin="0,4,10,4" IsVisible="{Binding !IsBatchMode}"/>
+                <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding TargetDecText}" Margin="0,4,0,4" Watermark="decimal degrees (-47.4795) or +DD:MM:SS (-47:28:46)" IsVisible="{Binding !IsBatchMode}"/>
 
                 <TextBlock Grid.Row="3" Grid.Column="0" Text="Filter:" VerticalAlignment="Center" Margin="0,4,10,4"/>
                 <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{Binding FilterOptions}"
@@ -44,9 +84,19 @@
 
                 <TextBlock Grid.Row="4" Grid.Column="0" Text="AAVSO Observer Code:" VerticalAlignment="Center" Margin="0,4,10,4"/>
                 <TextBox Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding AavsoObserverCode}" Margin="0,4,0,4" Watermark="optional"/>
+
+                <TextBlock Grid.Row="5" Grid.Column="0" Text="AAVSO GROUP:" VerticalAlignment="Center" Margin="0,4,10,4"/>
+                <TextBox Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding AavsoGroup}" Margin="0,4,0,4"
+                         Watermark="optional — e.g. a campaign ID; written to the GROUP field of every AAVSO record"/>
             </Grid>
-            <TextBlock Classes="hint" TextWrapping="Wrap"
-                       Text="'Look Up RA/Dec' queries AAVSO VSX, then NASA Exoplanet Archive, then SIMBAD, in that order, and fills in whichever resolves the name first."/>
+
+            <!-- What date the Target RA/Dec is for: corrected at Look Up, picked on the image
+                 (Field Viewer, Comp Stars tab), or a catalog position (epoch 2000). -->
+            <TextBlock Classes="hint" TextWrapping="Wrap" Text="{Binding TargetPositionNote}"
+                       IsVisible="{Binding !IsBatchMode}"/>
+
+            <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding !IsBatchMode}"
+                       Text="'Look Up RA/Dec' queries AAVSO VSX, then NASA Exoplanet Archive, then SIMBAD, in that order, and fills in whichever resolves the name first. When the frames are loaded it also moves the position to the frames' date using the star's proper motion from Gaia DR3, so a fast-moving star is marked where it actually is. To pick the target by clicking it on the image (handy when the catalog position lands on a neighbor in a crowded field), use Pick Target in the Field Viewer on the Comp Stars tab."/>
 
             <TextBlock Classes="hint" Classes.err="{Binding LookupFailed}" Text="{Binding Status}" Margin="0,8,0,0"/>
 

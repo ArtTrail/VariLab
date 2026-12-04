@@ -287,7 +287,7 @@ near the given target RA/Dec, but they use the result very differently:
 In a crowded field, "nearest" does not mean "correct." Live-tested on V1786 Cen (RA
 201.91767, Dec −47.60011, per AAVSO VSX): Python's `resolve_target` step resolved to a
 position ~4.4″ away, G=12.03, BP-RP=1.45 — a star roughly 2 magnitudes too bright to be
-the real target (V1786 Cen is an RRab, VSX-catalogued V range 13.91-14.68). C#'s
+the real target (V1786 Cen is an RRab, VSX-cataloged V range 13.91-14.68). C#'s
 equivalent target handling is not exposed to this failure mode, because it never lets
 a nearest-Gaia-match override the given position.
 

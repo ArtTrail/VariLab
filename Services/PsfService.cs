@@ -188,19 +188,21 @@ public static class PsfService
     }
 
     /// <summary>
-    /// Return detector gain in e-/ADU from EGAIN or GAIN header keywords.
-    /// Sanity-checked to 0.1–10 e-/ADU; falls back to 1.0.
+    /// Return detector gain in e-/ADU for this frame, resolved through the active Sensor/Detector
+    /// profile (issue #34): EGAIN/GAIN from the header (sanity-checked 0.1–10 e-/ADU) or a manual
+    /// override, falling back to 1.0. See <see cref="SensorSettingsService.ResolveGain"/>.
     /// </summary>
-    public static double GetGain(FitsHeaderService.FitsHeader hdr)
-    {
-        var egain = hdr.GetDouble("EGAIN");
-        if (egain.HasValue && egain.Value is >= 0.1 and <= 10.0) return egain.Value;
+    public static double GetGain(FitsHeaderService.FitsHeader hdr) =>
+        SensorSettingsService.ResolveGain(hdr).Value;
 
-        var gain = hdr.GetDouble("GAIN");
-        if (gain.HasValue && gain.Value is >= 0.1 and <= 10.0) return gain.Value;
-
-        return 1.0;
-    }
+    /// <summary>
+    /// Return detector read noise in electrons for this frame, resolved through the active
+    /// Sensor/Detector profile (issues #33/#34): a read-noise header keyword
+    /// (RDNOISE/READNOIS/…) or a manual override, falling back to the configured default. Feeds
+    /// the read-noise term in the SNR/noise model below.
+    /// </summary>
+    public static double GetReadNoise(FitsHeaderService.FitsHeader hdr) =>
+        SensorSettingsService.ResolveReadNoise(hdr).Value;
 
     // ── PSF measurement ───────────────────────────────────────────────────────
 
@@ -214,7 +216,7 @@ public static class PsfService
     /// </summary>
     public static PsfResult Measure(
         float[,] image, int cx, int cy,
-        double saturationAdu, double gainEPerAdu)
+        double saturationAdu, double gainEPerAdu, double readNoiseE = 0.0)
     {
         int rows = image.GetLength(0);
         int cols = image.GetLength(1);
@@ -327,8 +329,18 @@ public static class PsfService
 
         if (flux <= 0) return Fail("Non-positive aperture flux");
 
+        // CCD/CMOS noise equation (Howell, Handbook of CCD Astronomy; Merline & Howell 1995):
+        // source shot + sky shot + read-noise variance. flux/background stay in ADU and the shot
+        // terms are divided by gain (that is algebraically the electron-domain SNR — the gain
+        // factors cancel), so the read-noise term must be expressed on the SAME ADU scale:
+        // convert read noise from electrons to ADU (RN_ADU = RN_e / gain) before squaring, i.e.
+        // nPix·RN²/gain². At gain = 1 this equals the plain nPix·RN² and matches earlier behavior;
+        // at non-unity gain (e.g. 0.33 e-/ADU) the /gain² is required for a correct read-noise
+        // contribution (issues #33/#34). readNoiseE defaults to 0 → source+sky-only behavior.
         double gain      = Math.Max(0.1, gainEPerAdu);
-        double noiseVar  = flux / gain + nPix * Math.Max(0, background) / gain;
+        double rnAdu     = readNoiseE / gain;
+        double noiseVar  = flux / gain + nPix * Math.Max(0, background) / gain
+                         + nPix * rnAdu * rnAdu;
         double snr       = noiseVar > 0 ? flux / Math.Sqrt(noiseVar) : 0;
 
         return new PsfResult(true, fwhmX, fwhmY, fwhmMean, peakAdu, snr, saturated);
@@ -352,13 +364,58 @@ public static class PsfService
     /// spurious flux changes into a differential light curve.
     /// Sky background is the sigma-clipped median of the annulus (2 passes, 3σ),
     /// rejecting contaminating stars in the annulus. (cx, cy) is a sub-pixel
-    /// centre (typically from <see cref="RefineCentroid"/>) — the aperture/annulus
+    /// center (typically from <see cref="RefineCentroid"/>) — the aperture/annulus
     /// masks are evaluated against the precise double position, not rounded first.
     /// </summary>
+    /// <summary>
+    /// Detects a QUANTIZED sky background — very short and/or low-gain exposures where the raw sky is
+    /// only a few ADU steps, so after dark subtraction a large share of sky pixels land on one
+    /// identical value (typically exactly 0, wherever the raw value equaled the dark). On such data the
+    /// annulus MEDIAN snaps to that spike instead of the true mean sky, and the per-pixel error,
+    /// multiplied by the aperture area, can bias faint-star fluxes badly (measured: up to ~1.3 mag on
+    /// 1.5–4 s gain-0 frames). Test (central 60% of the frame, ~200k-pixel subsample, sky-level pixels
+    /// below median + 3 robust σ): the most common single value holds at least
+    /// <paramref name="threshold"/> of them AND lies within 1 σ of the median — so it sits inside the
+    /// sky distribution where it moves the median. Sampling only the center keeps the zero-filled
+    /// borders of registered frames from triggering it. Normal exposures: most common value ≲ 3%.
+    /// </summary>
+    public static bool IsSkyQuantized(float[,] image, out double spikeFraction, double threshold = 0.10)
+    {
+        spikeFraction = 0;
+        int rows = image.GetLength(0), cols = image.GetLength(1);
+        int y0 = rows / 5, y1 = rows - rows / 5, x0 = cols / 5, x1 = cols - cols / 5;
+        int step = Math.Max(1, (int)Math.Sqrt((double)(y1 - y0) * (x1 - x0) / 200_000));
+        var vals = new List<float>(220_000);
+        for (int y = y0; y < y1; y += step)
+            for (int x = x0; x < x1; x += step)
+            {
+                float v = image[y, x];
+                if (float.IsFinite(v)) vals.Add(v);
+            }
+        if (vals.Count < 1000) return false;
+        var sorted = vals.ToArray(); Array.Sort(sorted);
+        float med = sorted[sorted.Length / 2];
+        var dev = sorted.Select(v => Math.Abs(v - med)).ToArray(); Array.Sort(dev);
+        double sig = 1.4826 * dev[dev.Length / 2];
+        double hi = med + 3 * Math.Max(sig, 1e-6);
+        var counts = new Dictionary<float, int>();
+        int n = 0;
+        foreach (var v in vals)
+        {
+            if (v > hi) continue;
+            n++;
+            counts[v] = counts.TryGetValue(v, out var c) ? c + 1 : 1;
+        }
+        if (n < 1000) return false;
+        var top = counts.MaxBy(kv => kv.Value);
+        spikeFraction = top.Value / (double)n;
+        return spikeFraction >= threshold && Math.Abs(top.Key - med) <= Math.Max(sig, 1e-6);
+    }
+
     public static ApertureResult MeasureAperture(
         float[,] image, double cx, double cy,
         double apertureRadiusPx, double annulusInnerPx, double annulusOuterPx,
-        double saturationAdu, double gainEPerAdu)
+        double saturationAdu, double gainEPerAdu, double readNoiseE = 0.0, bool clippedMeanSky = false)
     {
         int rows = image.GetLength(0);
         int cols = image.GetLength(1);
@@ -405,7 +462,12 @@ public static class PsfService
         }
 
         skyPixels.Sort();
-        double background = skyPixels[skyPixels.Count / 2];
+        // clippedMeanSky (issue #38, Transforms): on very short / low-gain exposures the sky is only a
+        // few ADU steps, so pixel values are coarsely quantized (a large fraction exactly 0) and the
+        // median snaps to a discrete level instead of the true mean sky; summed over the aperture,
+        // that bias swamps faint stars. The sigma-clipped MEAN is unbiased there. Default (false)
+        // keeps the original median behavior for all existing photometry.
+        double background = clippedMeanSky ? skyPixels.Average() : skyPixels[skyPixels.Count / 2];
 
         // ── 2. Peak ADU within the aperture (saturation check) ───────────────
         double peakAdu = 0;
@@ -440,8 +502,15 @@ public static class PsfService
         double flux = apSum - nPix * background;
         if (flux <= 0) return FailAperture("Non-positive aperture flux");
 
+        // CCD/CMOS noise equation (source shot + sky shot + read-noise variance); see the fuller
+        // note in Measure(). Read noise (electrons) is put on the same ADU scale as the shot terms
+        // via RN_ADU = RN_e / gain, i.e. nPix·RN²/gain² — required for a correct read-noise
+        // contribution at non-unity gain (issues #33/#34); identical to nPix·RN² when gain = 1.
+        // readNoiseE defaults to 0 → backward-compatible source+sky-only behavior.
         double gain     = Math.Max(0.1, gainEPerAdu);
-        double noiseVar = flux / gain + nPix * Math.Max(0, background) / gain;
+        double rnAdu    = readNoiseE / gain;
+        double noiseVar = flux / gain + nPix * Math.Max(0, background) / gain
+                        + nPix * rnAdu * rnAdu;
         double snr      = noiseVar > 0 ? flux / Math.Sqrt(noiseVar) : 0;
 
         return new ApertureResult(true, flux, background, peakAdu, snr, saturated);
@@ -508,6 +577,86 @@ public static class PsfService
 
         double dist = Math.Sqrt((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
         return dist <= searchRadiusPx ? (bx, by) : (cx, cy);
+    }
+
+    /// <summary>
+    /// Crowded-field centroid, independent of any aperture size. RefineCentroid's center of mass
+    /// over a box of 1.5 × the aperture radius is pulled toward every neighbor inside that box, so
+    /// in a cluster the same star in the same frame got a different position at each aperture size
+    /// (M15 V0829: past the drift limit at 1.0–1.3 × FWHM in two thirds of the frames; V0964: onto a
+    /// neighbor in every frame at 2.2 ×). Here: (1) climb from the predicted position to the local
+    /// brightness peak whose slope it sits on (3×3-smoothed, 8-connected steepest ascent) — the
+    /// target's own peak when the plate solve is good, not the brightest star nearby; (2) center of
+    /// mass in a small circle (~0.6 × FWHM) around that peak, sky = median of the surrounding box,
+    /// re-centered three times. Returns the start position when there's no local signal (the
+    /// caller's drift limit still applies to the result).
+    /// </summary>
+    public static (double X, double Y) RefineCentroidPeak(
+        float[,] image, double cx, double cy, double fwhmPx, double maxClimbPx)
+    {
+        int rows = image.GetLength(0), cols = image.GetLength(1);
+        double f = fwhmPx is > 1 and < 60 ? fwhmPx : 4.0;
+        int w = Math.Max(2, (int)Math.Round(0.6 * f));
+        int boxR = Math.Max(10, (int)Math.Ceiling(2.5 * f));
+        int x = (int)Math.Round(cx), y = (int)Math.Round(cy);
+        int edge = boxR + 2;
+        bool Inside(int px, int py) => px >= edge && py >= edge && px < cols - edge && py < rows - edge;
+        if (!Inside(x, y)) return (cx, cy);
+
+        double S(int px, int py)
+        {
+            double s = 0;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) s += image[py + dy, px + dx];
+            return s;
+        }
+
+        // 1. steepest ascent to the local peak
+        int maxSteps = (int)Math.Ceiling(maxClimbPx) + 3;
+        double cur = S(x, y);
+        for (int step = 0; step < maxSteps; step++)
+        {
+            int bx = x, by = y; double best = cur;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = x + dx, ny = y + dy;
+                    if (!Inside(nx, ny)) continue;
+                    double v = S(nx, ny);
+                    if (v > best) { best = v; bx = nx; by = ny; }
+                }
+            if (bx == x && by == y) break;
+            x = bx; y = by; cur = best;
+        }
+
+        // 2. local sky: median of the box around the peak
+        var vals = new List<float>((2 * boxR + 1) * (2 * boxR + 1));
+        for (int dy = -boxR; dy <= boxR; dy++)
+            for (int dx = -boxR; dx <= boxR; dx++)
+                vals.Add(image[y + dy, x + dx]);
+        vals.Sort();
+        double bg = vals[vals.Count / 2];
+
+        // 3. small-window center of mass around the peak
+        double ox = x, oy = y;
+        for (int iter = 0; iter < 3; iter++)
+        {
+            int icx = (int)Math.Round(ox), icy = (int)Math.Round(oy);
+            if (!Inside(icx, icy)) break;
+            double sw = 0, swx = 0, swy = 0;
+            for (int dy = -w; dy <= w; dy++)
+                for (int dx = -w; dx <= w; dx++)
+                {
+                    if (dx * dx + dy * dy > w * w) continue;
+                    double v = Math.Max(0.0, image[icy + dy, icx + dx] - bg);
+                    sw += v; swx += v * (icx + dx); swy += v * (icy + dy);
+                }
+            if (sw <= 0) return (cx, cy);
+            double nx2 = swx / sw, ny2 = swy / sw;
+            if (Math.Abs(nx2 - x) > w || Math.Abs(ny2 - y) > w) break;   // stay on this peak
+            ox = nx2; oy = ny2;
+        }
+        return (ox, oy);
     }
 
     // ── Field FWHM median (for outlier threshold) ─────────────────────────────

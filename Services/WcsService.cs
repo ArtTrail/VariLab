@@ -90,4 +90,33 @@ public static class WcsService
         int py = (int)Math.Round(dy + wcs.Crpix2);
         return (px, py);
     }
+
+    /// <summary>
+    /// Convert a FITS pixel (1-based, fractional allowed) → sky (RA/Dec in decimal
+    /// degrees). The exact inverse of <see cref="SkyToPixel"/>: pixel offset → CD matrix →
+    /// standard (tangent-plane) coordinates → inverse gnomonic (TAN) deprojection.
+    /// Used for issue #63 (click a star on the field image → its coordinates).
+    /// </summary>
+    public static (double Ra, double Dec) PixelToSky(WcsInfo wcs, double px, double py)
+    {
+        double dx = px - wcs.Crpix1;
+        double dy = py - wcs.Crpix2;
+
+        // CD matrix: pixel offset → intermediate world coords (degrees), then → radians.
+        double xi  = (wcs.Cd11 * dx + wcs.Cd12 * dy) * Math.PI / 180.0;
+        double eta = (wcs.Cd21 * dx + wcs.Cd22 * dy) * Math.PI / 180.0;
+
+        double a0   = wcs.Crval1 * Math.PI / 180.0;
+        double d0   = wcs.Crval2 * Math.PI / 180.0;
+        double cosD = Math.Cos(d0), sinD = Math.Sin(d0);
+
+        double denom = cosD - eta * sinD;
+        double ra  = a0 + Math.Atan2(xi, denom);
+        double dec = Math.Atan2(sinD + eta * cosD, Math.Sqrt(denom * denom + xi * xi));
+
+        ra  *= 180.0 / Math.PI;
+        dec *= 180.0 / Math.PI;
+        ra = ((ra % 360.0) + 360.0) % 360.0;   // normalize RA to [0, 360)
+        return (ra, dec);
+    }
 }

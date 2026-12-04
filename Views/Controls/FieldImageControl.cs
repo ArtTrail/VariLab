@@ -63,7 +63,7 @@ public class FieldImageControl : Control
     private static readonly IBrush _emptyBrush     = new SolidColorBrush(Color.Parse("#888888"));
     private static readonly IBrush _targetBrush    = new SolidColorBrush(Color.Parse("#a60000")); // deep red
     private static readonly IBrush _compBrush      = new SolidColorBrush(Color.Parse("#0a6e0a")); // deep green
-    private static readonly IBrush _annulusBrush   = new SolidColorBrush(Color.Parse("#a0a0a0")); // muted grey
+    private static readonly IBrush _annulusBrush   = new SolidColorBrush(Color.Parse("#a0a0a0")); // muted gray
 
     private static readonly IBrush _haloBrush       = new SolidColorBrush(Color.Parse("#ffffff"));
 

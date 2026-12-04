@@ -39,5 +39,13 @@ public abstract class ViewModelBase : ObservableObject
     protected void StopElapsedTimer() => _elapsedTimer?.Stop();
 
     private void OnElapsedTimerTick(object? sender, EventArgs e) =>
-        ElapsedText = (DateTime.UtcNow - _elapsedStartedAt).ToString(@"hh\:mm\:ss");
+        ElapsedText = FormatElapsed(DateTime.UtcNow - _elapsedStartedAt);
+
+    /// <summary>Issue #39 — formats from TotalHours rather than TimeSpan's "hh" specifier, which
+    /// is hours-WITHIN-A-DAY (00-23): past 24h it rolls the day into the unshown "d" component
+    /// and restarts at 00, so a long batch's Elapsed display wrongly reset to 00:00:00 at the
+    /// 24h mark. This keeps counting (e.g. "25:03:11" for a 25h 3m run) instead of wrapping.
+    /// Shared so BatchViewModel's separate per-target timer gets the same fix.</summary>
+    internal static string FormatElapsed(TimeSpan ts) =>
+        $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}";
 }

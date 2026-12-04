@@ -16,6 +16,37 @@ public static class ExcelExportService
     public record ExportRow(double Jd, double Mag, double MagErr, double? Airmass);
     public record PlotImage(string Label, byte[] PngBytes, int Width, int Height);
 
+    /// <summary>Adds (or updates) an "AID Vetting" sheet in an already-written report, recording
+    /// how this run's measured magnitude compares to the AAVSO International Database in the same
+    /// band. Upserts by mode, so re-running the check overwrites rather than piling up rows.</summary>
+    public static void AppendAidVetting(string path, string mode, string band, string comparison)
+    {
+        const string sheetName = "AID Vetting";
+        using var wb = new XLWorkbook(path);
+        var ws = wb.Worksheets.Contains(sheetName) ? wb.Worksheet(sheetName) : wb.AddWorksheet(sheetName);
+        if (ws.Cell(1, 1).GetString() != "Mode")
+        {
+            ws.Cell(1, 1).Value = "Mode";
+            ws.Cell(1, 2).Value = "Band";
+            ws.Cell(1, 3).Value = "AID comparison";
+            ws.Row(1).Style.Font.Bold = true;
+        }
+        // find an existing row for this mode (upsert), else the first empty row
+        int row = 2;
+        var last = ws.LastRowUsed();
+        int lastNum = last?.RowNumber() ?? 1;
+        for (int r = 2; r <= lastNum; r++)
+        {
+            if (string.Equals(ws.Cell(r, 1).GetString(), mode, StringComparison.OrdinalIgnoreCase)) { row = r; break; }
+            row = r + 1;
+        }
+        ws.Cell(row, 1).Value = mode;
+        ws.Cell(row, 2).Value = band;
+        ws.Cell(row, 3).Value = comparison;
+        ws.Columns(1, 3).AdjustToContents();
+        wb.Save();
+    }
+
     public static void Export(
         string path,
         string filterCode,

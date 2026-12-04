@@ -3,12 +3,25 @@
              xmlns:vm="using:VariLab.ViewModels"
              xmlns:dg="using:Avalonia.Controls"
              x:DataType="vm:PhotometryViewModel"
+        xmlns:ctrl="using:VariLab.Views.Controls"
              x:Class="VariLab.Views.Tabs.PhotometryView">
 
     <DockPanel Margin="16">
 
         <StackPanel DockPanel.Dock="Top" Spacing="12">
-            <TextBlock Classes="h2" Text="Photometry — Multi-Frame Differential"/>
+            <!-- Batch Process: shown while a Manual batch target is being configured. -->
+            <Border IsVisible="{Binding IsBatchConfiguring}" Background="#2e3b4e" BorderBrush="#88c0d0"
+                    BorderThickness="1" CornerRadius="4" Padding="12,8">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Text="{Binding BatchConfigText}" FontWeight="SemiBold" Foreground="#88c0d0" VerticalAlignment="Center"/>
+                    <Button Classes="primary" Content="Save Photometry to Batch" Command="{Binding SavePhotometryToBatchCommand}"
+                            ToolTip.Tip="Saves this target's Aperture / PSF Fit choice and aperture settings (Auto, or the Manual size — e.g. one applied from Aperture Sweep) to the batch, and ticks Photometry in the Batch window. Running the photometry here first is optional."/>
+                </StackPanel>
+            </Border>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Photometry — Multi-Frame Differential" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Photometry tab" HelpText="Measures the target and every included comp on every frame (frames you excluded in the Field Viewer are skipped), and combines the comps into a weighted-median ensemble, with 3σ rejection of outlying frames.&#10;&#10;Aperture: a fixed circular aperture with an annulus around it. Fast and robust for isolated stars. Aperture size: Auto (1.7 × the comps' median FWHM) or Manual. Aperture Sweep compares several sizes; Aperture Preview shows the aperture and annulus on the stars.&#10;&#10;PSF Fit: fits a model of the star's shape, fitting close neighbors at the same time. Better in crowded fields; needs the PSF engine (PSF Engine Setup). Frames where the target can't be fit reliably are rejected with the engine's reason.&#10;&#10;Check both to run Aperture, then PSF Fit. Each finished run is exported automatically (Results tab).&#10;&#10;Table: one row per frame, with magnitude, error, signal-to-noise, comps used, and why a frame was rejected. Exclude Transit removes a time range (e.g. an exoplanet transit) from the light curve.&#10;&#10;Run Log: live progress of the run; Pop Out opens it in its own window."/>
+            </StackPanel>
             <TextBlock Classes="hint" TextWrapping="Wrap"
                        Text="Fixed-aperture photometry on the target and every Stone-ensemble comp star across all frames, combined via weighted-median ensemble differential photometry, with 3σ frame rejection."/>
 
@@ -22,6 +35,42 @@
                         IsVisible="{Binding IsPsfFit}"/>
             </StackPanel>
 
+            <!-- Issue #72: aperture sizing. Auto (default) = original 1.7x reference FWHM sizing;
+                 Manual = user multiplier, annulus follows the aperture unless Advanced is used.
+                 Applies to Aperture mode only. -->
+            <StackPanel Spacing="6" IsVisible="{Binding IsAperture}">
+                <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBlock Text="Aperture size:" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                    <RadioButton GroupName="apsize" Content="Auto" IsChecked="{Binding !ApertureManual}"
+                                 ToolTip.Tip="Aperture radius = 1.7 x the comparison stars' median FWHM on the first frame; sky annulus 3x to 5x FWHM. Recommended for most data."/>
+                    <RadioButton GroupName="apsize" Content="Manual:" IsChecked="{Binding ApertureManual}"
+                                 ToolTip.Tip="Set the aperture radius as a multiple of the reference FWHM. Useful for defocused data or a run whose PSF changes (focus drift, dew), where a larger aperture captures more of each star's light."/>
+                    <NumericUpDown Value="{Binding ApertureMultiplier}" IsEnabled="{Binding ApertureManual}"
+                                   Minimum="0.5" Maximum="4" Increment="0.1" FormatString="0.0#" Width="130"/>
+                    <TextBlock Classes="hint" Text="x FWHM" VerticalAlignment="Center"/>
+                    <Button Classes="toolbar" Content="Aperture Sweep" Command="{Binding OpenApertureSweepCommand}"
+                            ToolTip.Tip="Run the same frames at several aperture sizes and compare how the target and the comparison stars respond, to help choose a Manual size."/>
+                    <Button Classes="toolbar" Content="Aperture Preview" Command="{Binding OpenAperturePreviewCommand}"
+                            ToolTip.Tip="See the aperture and annulus drawn at true scale around the target and every comparison star, adjust them with up/down arrows, and check for neighboring stars inside the aperture and annulus."/>
+                </StackPanel>
+                <TextBlock Classes="hint" Text="{Binding SizingPreview}" TextWrapping="Wrap"/>
+                <Expander Header="Advanced: sky annulus" IsVisible="{Binding ApertureManual}" HorizontalAlignment="Left">
+                    <StackPanel Spacing="6" Margin="0,4,0,0">
+                        <CheckBox Content="Annulus follows the aperture (recommended)" IsChecked="{Binding AnnulusFollowsAperture}"
+                                  ToolTip.Tip="Keeps the sky annulus at the same proportions Auto uses (inner 1.76x, outer 2.94x the aperture radius). Enlarging the aperture inside a fixed annulus was measured to make results worse."/>
+                        <StackPanel Orientation="Horizontal" Spacing="8" IsEnabled="{Binding !AnnulusFollowsAperture}">
+                            <TextBlock Text="Inner:" VerticalAlignment="Center"/>
+                            <NumericUpDown Value="{Binding AnnulusInnerX}" Minimum="1.1" Maximum="8" Increment="0.1" FormatString="0.0#" Width="120"/>
+                            <TextBlock Text="Outer:" VerticalAlignment="Center"/>
+                            <NumericUpDown Value="{Binding AnnulusOuterX}" Minimum="1.5" Maximum="12" Increment="0.1" FormatString="0.0#" Width="120"/>
+                            <TextBlock Classes="hint" Text="x aperture radius" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Expander>
+                <TextBlock Classes="hint" Text="{Binding LastSizingSummary, StringFormat='Last run: {0}'}"
+                           IsVisible="{Binding LastSizingSummary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+
             <StackPanel Orientation="Horizontal" Spacing="10">
                 <Button Classes="primary" Content="Run" Command="{Binding RunCommand}" IsEnabled="{Binding !IsRunning}"/>
                 <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsEnabled="{Binding IsRunning}"/>
@@ -32,6 +81,30 @@
             </StackPanel>
 
             <TextBlock Text="{Binding Summary}" FontWeight="Bold" IsVisible="{Binding Summary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+        </StackPanel>
+
+        <!-- Run Log: every progress message (each frame, every PSF-engine line), live, so a
+             long run can be followed. Pop Out opens the same log in its own window. -->
+        <Border DockPanel.Dock="Bottom" Height="200" BorderBrush="{StaticResource BrushSep}" BorderThickness="1" Margin="0,4,0,0">
+            <ListBox x:Name="LogListBox" ItemsSource="{Binding LogLines}" Background="Transparent"
+                     FontFamily="Consolas,Courier New,monospace" FontSize="13">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="x:String">
+                        <SelectableTextBlock Text="{Binding}" TextWrapping="NoWrap"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+                <ListBox.Styles>
+                    <Style Selector="ListBoxItem">
+                        <Setter Property="Padding" Value="4,0"/>
+                        <Setter Property="MinHeight" Value="0"/>
+                    </Style>
+                </ListBox.Styles>
+            </ListBox>
+        </Border>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Spacing="12" Margin="0,12,0,0">
+            <TextBlock Classes="h2" Text="Run Log" VerticalAlignment="Center"/>
+            <Button Classes="toolbar" Content="Pop Out" Command="{Binding PopOutLogCommand}"
+                    ToolTip.Tip="Open the Run Log in its own window, to keep it in view while you work in other tabs."/>
         </StackPanel>
 
         <dg:DataGrid Margin="0,16,0,0" ItemsSource="{Binding Points}" AutoGenerateColumns="False" IsReadOnly="True">

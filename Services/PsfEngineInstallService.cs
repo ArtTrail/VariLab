@@ -10,7 +10,7 @@ namespace VariLab.Services;
 
 public record PythonInfo(string Version, string ExePath)
 {
-    /// <summary>PSF-fit engine dependencies (astropy>=7.2, photutils>=2.3) require
+    /// <summary>PSF-fit engine dependencies (astropy>=7.2, photutils>=3.0) require
     /// Python >=3.11 — confirmed directly: installing against 3.10 failed with
     /// "No matching distribution found for astropy==7.2".</summary>
     public static bool IsCompatible(string version)
@@ -190,15 +190,22 @@ public static class PsfEngineInstallService
         await RunStreamAsync(venvPythonExe, $"-m pip install -r \"{requirementsPath}\" --no-warn-script-location", log, ct);
     }
 
-    /// <summary>Confirms astropy and photutils are actually importable in the given
-    /// interpreter — distinct from a successful pip exit code, which doesn't guarantee
-    /// the packages actually import cleanly afterward.</summary>
+    /// <summary>Confirms the engine's three core dependencies — astropy, photutils AND
+    /// astroquery — are actually importable in the given interpreter, distinct from a
+    /// successful pip exit code (which doesn't guarantee the packages import cleanly
+    /// afterward). astroquery is included deliberately: a venv can finish setup with
+    /// astropy/photutils present but astroquery missing (a partial/failed provision — seen in
+    /// the field), and the engine then silently skips its target-neighbor deblend lookup
+    /// ("No module named 'astroquery'") and fits a blended target as an isolated star,
+    /// quietly degrading photometry on crowded fields. Gating readiness on all three makes an
+    /// incomplete venv fail this check so the setup/reinstall path reprovisions it from
+    /// requirements.txt (which lists astroquery) instead of running half-equipped.</summary>
     public static async Task<bool> CanRunPsfEngineAsync(string pythonExe, CancellationToken ct = default)
     {
         try
         {
             var psi = new ProcessStartInfo(pythonExe,
-                "-c \"import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('astropy') and importlib.util.find_spec('photutils') else 1)\"")
+                "-c \"import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('astropy') and importlib.util.find_spec('photutils') and importlib.util.find_spec('astroquery') else 1)\"")
             {
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 UseShellExecute = false,       CreateNoWindow        = true,

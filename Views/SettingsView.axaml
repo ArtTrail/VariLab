@@ -1,0 +1,100 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:VariLab.ViewModels"
+             x:DataType="vm:SettingsViewModel"
+        xmlns:ctrl="using:VariLab.Views.Controls"
+             x:Class="VariLab.Views.SettingsView">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="20" Spacing="12">
+
+        <TextBlock Classes="title" Text="Settings"/>
+
+        <!-- ── Sensor/Detector ─────────────────────────────────────────── -->
+        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,0">
+            <TextBlock Classes="h2" Text="Sensor/Detector" VerticalAlignment="Center"/>
+            <ctrl:HelpButton HelpTitle="Settings" HelpText="Sensor/Detector: gain (e⁻/ADU) and read noise (e⁻) set the error bars only; they do not change the measured magnitudes. Use From FITS header, or Manual when the header's GAIN is a camera setting rather than e⁻/ADU.&#10;&#10;PSF Fit: how often the star-shape model (ePSF) is rebuilt during a run, so it follows changes in seeing and focus.&#10;&#10;Performance: how many frames are processed at once. More is faster on many-core machines with fast disks; test on your own computer.&#10;&#10;Show a settings summary before each run: shows which gain and read noise a run will use and flags problems."/>
+        </StackPanel>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="Detector gain and read noise feed the signal-to-noise / uncertainty model. They scale the reported error bars only — they do NOT change measured magnitudes (gain cancels in the differential flux ratio). Each can be read from the FITS header, or entered manually to override the header (or supply a value when the header has none)."/>
+
+        <!-- Profile picker -->
+        <Grid ColumnDefinitions="Auto,*,Auto" Margin="0,4,0,0">
+            <TextBlock Grid.Column="0" Text="Profile:" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <ComboBox Grid.Column="1" ItemsSource="{Binding ProfileNames}"
+                      SelectedItem="{Binding SelectedProfileName}" HorizontalAlignment="Stretch"/>
+            <Button Grid.Column="2" Classes="toolbar" Content="Delete" Command="{Binding DeleteProfileCommand}" Margin="8,0,0,0"/>
+        </Grid>
+
+        <!-- Gain -->
+        <TextBlock Classes="h2" FontSize="16" Text="Gain (e⁻/ADU)" Margin="0,8,0,0"/>
+        <StackPanel Orientation="Horizontal" Spacing="18">
+            <RadioButton GroupName="gain" Content="From FITS header" IsChecked="{Binding GainFromHeader}"/>
+            <RadioButton GroupName="gain" Content="Manual:"          IsChecked="{Binding !GainFromHeader}"/>
+            <NumericUpDown Value="{Binding GainManual}" IsEnabled="{Binding !GainFromHeader}"
+                           Minimum="0.01" Maximum="100" Increment="0.05" FormatString="0.###" Width="130"/>
+        </StackPanel>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="Header mode uses EGAIN (or GAIN) when it's a valid 0.1–10 e⁻/ADU value; otherwise it falls back to 1.0. Note: many cameras write GAIN as a gain *setting* (e.g. 56), not e⁻/ADU — in that case use Manual with your camera's real e⁻/ADU."/>
+
+        <!-- Read noise -->
+        <TextBlock Classes="h2" FontSize="16" Text="Read noise (e⁻)" Margin="0,8,0,0"/>
+        <StackPanel Orientation="Horizontal" Spacing="18">
+            <RadioButton GroupName="rn" Content="From FITS header" IsChecked="{Binding ReadNoiseFromHeader}"/>
+            <RadioButton GroupName="rn" Content="Manual:"          IsChecked="{Binding !ReadNoiseFromHeader}"/>
+            <NumericUpDown Value="{Binding ReadNoiseManual}" IsEnabled="{Binding !ReadNoiseFromHeader}"
+                           Minimum="0" Maximum="100" Increment="0.5" FormatString="0.##" Width="130"/>
+        </StackPanel>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="Header mode uses RDNOISE / READNOIS (and similar) when present; otherwise it falls back to the app default (~2 e⁻). Set 0 to drop the read-noise term entirely."/>
+
+        <!-- Save as -->
+        <Grid ColumnDefinitions="Auto,*,Auto" Margin="0,10,0,0">
+            <TextBlock Grid.Column="0" Text="Save as:" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <TextBox Grid.Column="1" Text="{Binding ProfileNameInput}" Watermark="Profile name (e.g. QHY600M @ gain 56)"/>
+            <Button Grid.Column="2" Classes="primary" Content="Save &amp; activate" Command="{Binding SaveProfileCommand}" Margin="8,0,0,0"/>
+        </Grid>
+
+        <Border BorderBrush="{StaticResource BrushSep}" BorderThickness="0,1,0,0" Margin="0,10,0,0"/>
+
+        <!-- ── PSF Fit ─────────────────────────────────────────────────── -->
+        <TextBlock Classes="h2" Text="PSF Fit" Margin="0,6,0,0"/>
+        <Grid ColumnDefinitions="Auto,Auto,*" Margin="0,4,0,0">
+            <TextBlock Grid.Column="0" Text="Rebuild ePSF every" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <NumericUpDown Grid.Column="1" Value="{Binding EpsfRebuildInterval}" Minimum="0" Maximum="1000" Increment="10" FormatString="0" Width="130"/>
+            <TextBlock Grid.Column="2" Text="frames  (0 = single static ePSF)" VerticalAlignment="Center" Margin="10,0,0,0"/>
+        </Grid>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="PSF Fit builds an ePSF model of the star shape and fits every frame against it. With 0, one model is built from the reference frame and reused for the whole run — which can fit poorly (and mis-deblend close neighbors) as seeing/focus drift, making PSF noisier than Aperture on crowded targets. A value like 40–50 rebuilds the model periodically so it tracks those changes, at the cost of a little extra processing time. Only affects PSF Fit, not Aperture."/>
+
+        <Border BorderBrush="{StaticResource BrushSep}" BorderThickness="0,1,0,0" Margin="0,10,0,0"/>
+
+        <!-- ── Performance ─────────────────────────────────────────────── -->
+        <TextBlock Classes="h2" Text="Performance" Margin="0,6,0,0"/>
+        <Grid ColumnDefinitions="Auto,Auto,*" Margin="0,4,0,0">
+            <TextBlock Grid.Column="0" Text="Max parallel workers" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <NumericUpDown Grid.Column="1" Value="{Binding MaxParallelWorkers}" Minimum="1" Maximum="{Binding MaxAvailableCores}" Increment="1" FormatString="0" Width="130"/>
+            <TextBlock Grid.Column="2" Text="{Binding MaxAvailableCores, StringFormat='(this PC has {0} logical cores)'}" VerticalAlignment="Center" Margin="10,0,0,0"/>
+        </Grid>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="How many frames Aperture and PSF Fit process at once — up to this PC's own logical core count, shown above. Default 4 is a safe starting point, but the best value depends on your specific machine and storage, so it's worth testing rather than assuming one number fits every PC. Period Analysis (Analyze Period, Find Frequencies, Check Blazhko) also uses this many cores; that work is pure calculation, not disk reading, so it keeps getting faster with more workers (8 workers ran Analyze Period about 6× faster than 1, with identical results)."/>
+        <TextBlock Classes="hint" TextWrapping="Wrap" FontStyle="Italic" Margin="0,4,0,0"
+                   Text="Measured example (24-core laptop, NVMe SSD): Aperture kept getting faster all the way up to 24 workers (2.4x faster than the default of 4), while PSF Fit's gains leveled off around 12 workers (going higher gave no further improvement). Cancellation also takes a little longer to respond at higher worker counts (still under 1 second in that test). Results like these can vary a lot by machine and by whether your data is on an SSD/NVMe drive vs. a slower one — raise this gradually and compare a real run's timing at each step rather than jumping straight to the maximum."/>
+
+        <Border BorderBrush="{StaticResource BrushSep}" BorderThickness="0,1,0,0" Margin="0,10,0,0"/>
+
+        <!-- Pre-run popup opt-out -->
+        <CheckBox Content="Show a settings summary before each run" IsChecked="{Binding ShowSettingsBeforeRun}" Margin="0,6,0,0"/>
+        <TextBlock Classes="hint" TextWrapping="Wrap"
+                   Text="When on, a single or batch run first shows which gain / read noise it will use and flags any discrepancies (e.g. an invalid header GAIN). Turn off to run without the prompt; you can re-enable it here anytime. The values used are always recorded in each run's output regardless."/>
+
+        <TextBlock Classes="hint" Text="{Binding Status}" Foreground="{StaticResource BrushAccent}" Margin="0,4,0,0"
+                   IsVisible="{Binding Status, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+            <Button Classes="toolbar" Content="Close" Command="{Binding CloseCommand}"/>
+        </StackPanel>
+
+    </StackPanel>
+    </ScrollViewer>
+</UserControl>

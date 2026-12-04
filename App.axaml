@@ -1,11 +1,18 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="using:VariLab"
+             xmlns:converters="using:VariLab.Converters"
              x:Class="VariLab.App"
              RequestedThemeVariant="Dark">
 
+    <Application.DataTemplates>
+        <local:ViewLocator/>
+    </Application.DataTemplates>
+
     <Application.Resources>
         <ResourceDictionary>
-            <!-- ── Nord colour palette (matches TransitLab) ──────────────────── -->
+            <converters:StatusBrushConverter x:Key="StatusBrushConverter"/>
+            <!-- ── Nord color palette (matches TransitLab) ──────────────────── -->
             <SolidColorBrush x:Key="BrushBg"      Color="#2e3440"/>
             <SolidColorBrush x:Key="BrushBg2"     Color="#3b4252"/>
             <SolidColorBrush x:Key="BrushField"   Color="#434c5e"/>
@@ -29,6 +36,14 @@
         <Style Selector="Window">
             <Setter Property="Background" Value="{StaticResource BrushBg}"/>
             <Setter Property="FontFamily" Value="Arial"/>
+            <Setter Property="FontSize"   Value="20"/>
+        </Style>
+
+        <!-- Global Button content centering — Avalonia defaults to Stretch, which left-aligns
+             any button wider than its text. Ecosystem convention: center it everywhere. -->
+        <Style Selector="Button">
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment"   Value="Center"/>
         </Style>
 
         <!-- ── TextBlock classes ──────────────────────────────────────────── -->
@@ -142,7 +157,7 @@
         <!-- ── Menu bar ───────────────────────────────────────────────────── -->
         <Style Selector="MenuItem">
             <Setter Property="FontFamily" Value="Arial"/>
-            <Setter Property="FontSize"   Value="30"/>
+            <Setter Property="FontSize"   Value="18"/>
         </Style>
 
         <!-- ── TabControl / TabItem ───────────────────────────────────────── -->

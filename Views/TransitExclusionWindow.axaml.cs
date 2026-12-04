@@ -35,7 +35,7 @@ public partial class TransitExclusionWindow : Window
     }
 
     /// <summary>Shows the popup and returns the accepted per-frame excluded-flags array
-    /// (parallel to <paramref name="points"/>), or null if the user cancelled.</summary>
+    /// (parallel to <paramref name="points"/>), or null if the user canceled.</summary>
     public static Task<bool[]?> ShowAsync(Window owner, IReadOnlyList<PhotometryService.FramePoint> points, string yLabel)
     {
         var win = new TransitExclusionWindow

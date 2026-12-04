@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using VariLab.Models;
 using VariLab.Services;
+using VariLab.Views.Controls;
 
 namespace VariLab.ViewModels;
 
@@ -33,6 +34,45 @@ public partial class ResultsViewModel : ViewModelBase
         _data       = data;
         _compStars  = compStars;
         _photometry = photometry;
+        _applyTransform = ConfigService.Current.ApplyTransforms;
+    }
+
+    // ── Issue #38: apply the color-term calibration on export ─────────────────────────
+    [ObservableProperty] private bool _applyTransform;
+    [ObservableProperty] private string _transformStatus = "";
+    partial void OnApplyTransformChanged(bool value)
+    {
+        ConfigService.Current.ApplyTransforms = value;
+        ConfigService.Save();
+        TransformStatus = value ? "Will apply on the next export (Re-run Period Search to re-export this run)." : "";
+    }
+
+    /// <summary>The color-term correction for this run, if requested and possible.</summary>
+    private (double Delta, bool Applied, string Note) ComputeTransform()
+    {
+        if (!ApplyTransform) return (0, false, "");
+        var lib = TransformService.LoadLibrary();
+        DateTime? obs = _jd.Length > 0 ? DateTime.FromOADate(_jd[0] - 2415018.5) : null;
+        var cal = TransformService.FindForFilter(lib, _data.FilterCode, obs);
+        if (cal is null)
+        {
+            TransformStatus = $"⚠ Not applied: no calibration for filter {_data.FilterCode} in the library (Transforms tab).";
+            return (0, false, "");
+        }
+        var included = _compStars.Rows.Where(r => r.Selected && r.IsIncluded && r.Source is not null).Select(r => r.Source!.BpRp);
+        var res = TransformService.ComputeDelta(cal, _compStars.TargetBpRp, included);
+        if (!res.Ok)
+        {
+            TransformStatus = "⚠ Not applied: " + res.Message;
+            return (0, false, "");
+        }
+        TransformStatus = $"✓ Color transformation applied ({cal.SetupId}, T = {cal.T:+0.0000;-0.0000} ± {cal.TErr:0.0000}): {res.Message}";
+        string note = $"Transformed: color term T={cal.T.ToString("+0.0000;-0.0000", System.Globalization.CultureInfo.InvariantCulture)}" +
+                      $"+/-{cal.TErr.ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture)} per mag of Gaia BP-RP" +
+                      $" (setup {cal.SetupId}, {cal.ObservationDate}); target BP-RP {res.TargetColor.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture)}" +
+                      $", mean comp BP-RP {res.MeanCompColor.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture)}" +
+                      $", correction {res.Delta.ToString("+0.0000;-0.0000", System.Globalization.CultureInfo.InvariantCulture)} mag";
+        return (res.Delta, true, note);
     }
 
     [ObservableProperty] private string  _status         = "Run Photometry first.";
@@ -77,6 +117,34 @@ public partial class ResultsViewModel : ViewModelBase
     private string[] _files = [];
     private double? _lastAutoMaxPeriod;
     private double _epoch;
+
+    /// <summary>Issue #45 — the first mode's exported plot, held only until the second mode (same
+    /// target/night) runs and consumes it to bring both onto matching axes; see AutoExportAll.</summary>
+    private record PendingSiblingExport(
+        string TargetName, string InputDir, string ModeLabel,
+        List<PlotPoint> Points, List<double> MagErr,
+        string Title, string YLabel, string Subtitle, string PngPath,
+        (double XMin, double XMax, double YMin, double YMax) Range);
+    private PendingSiblingExport? _pendingSiblingExport;
+
+    /// <summary>Issue (AID vetting) — everything needed to re-stamp one mode's Stellar
+    /// Variability PNG / Excel with the AID magnitude comparison, captured at export time and
+    /// keyed by mode label so a single "Check vs AID" can vet (and stamp) both Aperture and PSF
+    /// results from this session. Range is the exact fixed axis range the final PNG used (null =
+    /// auto), updated if the #45 sibling re-render changed it, so re-stamping reproduces the plot.</summary>
+    private sealed class ModeExport
+    {
+        public required string Mode, Band, Folder, PngPath, Title, YLabel, Subtitle;
+        public string? ExcelPath;
+        public required double MeasuredMedian;
+        public required IReadOnlyList<PlotPoint> Points;
+        public required IReadOnlyList<double> MagErr;
+        public (double XMin, double XMax, double YMin, double YMax)? Range;
+    }
+    private readonly Dictionary<string, ModeExport> _modeExports = new();
+
+    [ObservableProperty] private string _aidVettingSummary = "";
+    [ObservableProperty] private bool _isVettingAid;
 
     /// <summary>Set by the view's code-behind to open an image file in an in-app viewer window.</summary>
     public Func<string, Task>? ViewImageFunc { get; set; }
@@ -133,6 +201,12 @@ public partial class ResultsViewModel : ViewModelBase
     /// <summary>Builds a "N comp star ensemble (Gaia + APASS + VSP)" label for the PNG header,
     /// naming only the catalogs actually used as a magnitude source for at least one comp —
     /// GSPC and G→V are both Gaia-derived, so either one counts as "Gaia".</summary>
+    /// <summary>The comps Photometry actually used: selected AND still ticked on the Comp Stars
+    /// tab (an unticked comp is left out of the ensemble, so it mustn't appear in the AAVSO notes,
+    /// the plot subtitle, the Excel report or the field image either).</summary>
+    private List<GaiaCompService.CompStarInfo> UsedComps() =>
+        _compStars.Rows.Where(r => r.Selected && r.IsIncluded && r.Source is not null).Select(r => r.Source!).ToList();
+
     private static string BuildCompSourceLabel(IReadOnlyList<GaiaCompService.CompStarInfo> comps)
     {
         var sources = new List<string>();
@@ -288,40 +362,119 @@ public partial class ResultsViewModel : ViewModelBase
             dir = GetNextResultsDir(baseDir, name, _jd[0], modeTag);
             var ts = Timestamp();
 
+            // Issue #38 — color-term transformation (a constant offset for ensemble photometry).
+            var (tDelta, transformed, transNote) = ComputeTransform();
+            var expMag = _mag.Select(m => m + tDelta).ToArray();
+
             var rows = new List<AavsoExportService.ExportRow>(_jd.Length);
             var excelRows = new List<ExcelExportService.ExportRow>(_jd.Length);
             for (int i = 0; i < _jd.Length; i++)
             {
                 double? am = double.IsNaN(_airmass[i]) ? null : _airmass[i];
-                rows.Add(new AavsoExportService.ExportRow(_jd[i], _mag[i], _magErr[i], am));
-                excelRows.Add(new ExcelExportService.ExportRow(_jd[i], _mag[i], _magErr[i], am));
+                rows.Add(new AavsoExportService.ExportRow(_jd[i], expMag[i], _magErr[i], am));
+                excelRows.Add(new ExcelExportService.ExportRow(_jd[i], expMag[i], _magErr[i], am));
             }
 
             // AAVSO Extended Format
-            var compNotes = AavsoExportService.BuildCompNotes(_compStars.Stars.ToList());
+            var compNotes = AavsoExportService.BuildCompNotes(UsedComps());
             var flipNote  = AavsoExportService.BuildFlipNote(_photometry.Points);
             var methodNote  = $"Photometry method: {modeLabel}";
+            // Issue #72 — record the aperture sizing (Auto or Manual) so a submitted curve can be
+            // reproduced and a Manual choice is visible to anyone using the data.
+            if (_photometry.Mode == PhotometryMode.Aperture && !string.IsNullOrWhiteSpace(_photometry.LastSizingSummary))
+                methodNote += $" ({_photometry.LastSizingSummary})";
+            // Quantized-sky runs: say that the sky was measured with a clipped mean.
+            if (_photometry.Mode == PhotometryMode.Aperture && !string.IsNullOrWhiteSpace(_photometry.LastSkyNote))
+                methodNote += $"; {_photometry.LastSkyNote}";
             var crowdingNote = _crowdingFlags.Count > 0
                 ? $"Crowding flags: {string.Join(", ", _crowdingFlags.Select(f => $"{f.StarLabel} (r={f.R:F2}, p={f.PValue:F4})"))} — see USER_GUIDE.md Appendix B"
                 : "";
-            var notes = string.Join("; ", new[] { methodNote, compNotes, flipNote, crowdingNote }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            // Issue #34 — record the gain/read noise (and their source) this run used, so the
+            // uncertainties are self-documenting even if the pre-run popup was opted out.
+            var sensor = SensorSettingsService.BuildRunSummary(_data.InputDirectory);
+            var sensorNote = $"Sensor: gain={sensor.Gain.Value:0.###} e-/ADU ({sensor.Gain.Source}), " +
+                             $"read noise={sensor.ReadNoise.Value:0.##} e- ({sensor.ReadNoise.Source})";
+            var notes = string.Join("; ", new[] { methodNote, compNotes, flipNote, crowdingNote, sensorNote, transNote }.Where(s => !string.IsNullOrWhiteSpace(s)));
             var aavsoText = AavsoExportService.Build(
-                _data.TargetName, _data.AavsoObserverCode, _data.FilterCode, $"VariLab v{VariLab.AppVersion.Version}",
-                rows, notes);
+                _data.AavsoName, _data.AavsoObserverCode, _data.FilterCode, $"VariLab v{VariLab.AppVersion.Version}",
+                rows, notes, transformed: transformed, group: _data.AavsoGroup);
             var aavsoPath = Path.Combine(dir, $"{name}_aavso_{ts}.txt");
-            File.WriteAllText(aavsoPath, aavsoText);
+            AavsoExportService.WriteFile(aavsoPath, aavsoText);
 
             // Stellar Variability PNG
-            var points = _jd.Select((j, i) => new PlotPoint(j, _mag[i])).ToList();
+            var points = _jd.Select((j, i) => new PlotPoint(j, expMag[i])).ToList();
             var title  = $"{name} (Label: VariLab)";
             var yLabel = $"{_data.FilterCode}mag";
-            double magMean = _mag.Average();
-            double magMin  = _mag.Min();
-            double magMax  = _mag.Max();
-            var subtitle = $"{BuildCompSourceLabel(_compStars.Stars)}  |  Filter: {_data.FilterCode}  |  Method: {modeLabel}\n" +
+            double magMean = expMag.Average();
+            double magMin  = expMag.Min();
+            double magMax  = expMag.Max();
+            var subtitle = $"{BuildCompSourceLabel(UsedComps())}  |  Filter: {_data.FilterCode}  |  Method: {modeLabel}\n" +
                             $"Mean mag: {magMean:F3}  |  Amplitude: {magMax - magMin:F3}  |  Range: {magMin:F3}–{magMax:F3}";
             var pngPath = Path.Combine(dir, $"{name}_Stellar_Variability_{ts}.png");
-            PlotExportService.ExportStellarVariabilityPng(pngPath, points, _magErr, title, "Time [JD]", yLabel, subtitle: subtitle);
+
+            // Issue #45 — when both Aperture and PSF Fit are run for the same target/night in one
+            // session, render both Stellar Variability PNGs on the SAME axes so they're honestly
+            // comparable (previously each mode auto-scaled independently, which could make one
+            // curve look artificially smoother than the other just from a tighter Y range — see
+            // the V1495 Cen aperture-vs-PSF investigation in the User Guide). The first mode to
+            // finish exports normally (its own auto-scale) and is stashed; the second mode, on
+            // finding a stash for the SAME target+night, unions both ranges, exports itself with
+            // the union, and re-renders the FIRST mode's already-written PNG file in place with
+            // that same union — so once both modes have run, both files on disk match. Excel's
+            // embedded Light Curve chart is intentionally out of scope here (that workbook is
+            // already closed/saved by the time the sibling mode runs; only the standalone PNG is
+            // corrected retroactively).
+            // Only pair the two DIFFERENT methods (one Aperture + one PSF Fit) of the SAME input
+            // dataset — never two runs of the same method, and never two runs on different folders.
+            // The dataset is identified by its input directory, not by the first accepted JD: the
+            // old FirstJd key both (a) mis-matched a re-run of a subset of the same target as a
+            // "sibling" whenever they shared a first frame — how a 44-minute single-night run
+            // inherited a 2-day-wide axis from an earlier combined-nights run — and (b) could FAIL
+            // to pair a genuine Aperture+PSF pair if the two methods happened to reject different
+            // first frames. Matching on the input directory is exact for both cases.
+            var myRange = VariabilityChartControl.ComputeAutoRange(points, _magErr);
+            (double XMin, double XMax, double YMin, double YMax)? pngRangeUsed;
+            if (_pendingSiblingExport is { } sib && sib.TargetName == name
+                && sib.InputDir == _data.InputDirectory && sib.ModeLabel != modeLabel)
+            {
+                // Match the two modes' axes ONLY when their zero-points agree — matching them lets
+                // the SCATTER be compared fairly. But when the methods disagree in mean magnitude by
+                // more than this tolerance (e.g. a mis-measuring PSF run reading ~0.2 mag brighter
+                // than Aperture), a shared axis mostly shows the zero-point GAP: it stretches the
+                // range so each mode's own curve is squished into one end with empty space above/
+                // below, conflating an offset with noise. In that case let each auto-scale to its
+                // own data — clearer and more honest (the sibling's PNG already is its own range).
+                const double ZeroPointMatchTolMag = 0.1;
+                double myMedian  = MedianOf(expMag);
+                double sibMedian = MedianOf(sib.Points.Select(p => p.Y).ToArray());
+
+                if (Math.Abs(myMedian - sibMedian) <= ZeroPointMatchTolMag)
+                {
+                    (double XMin, double XMax, double YMin, double YMax) union = (
+                        Math.Min(myRange.XMin, sib.Range.XMin), Math.Max(myRange.XMax, sib.Range.XMax),
+                        Math.Min(myRange.YMin, sib.Range.YMin), Math.Max(myRange.YMax, sib.Range.YMax));
+                    PlotExportService.ExportStellarVariabilityPng(pngPath, points, _magErr, title, "Time [JD]", yLabel, subtitle: subtitle, fixedRange: union);
+                    PlotExportService.ExportStellarVariabilityPng(sib.PngPath, sib.Points, sib.MagErr, sib.Title, "Time [JD]", sib.YLabel, subtitle: sib.Subtitle, fixedRange: union);
+                    pngRangeUsed = union;
+                    // The sibling's PNG was re-rendered with the union range — keep its cached range
+                    // in sync so a later AID re-stamp reproduces the matched axes.
+                    if (_modeExports.TryGetValue(sib.ModeLabel, out var prior)) prior.Range = union;
+                }
+                else
+                {
+                    // Too large a zero-point offset to match honestly — render this mode on its own
+                    // auto-range; the sibling's PNG stays as its own (already rendered that way).
+                    PlotExportService.ExportStellarVariabilityPng(pngPath, points, _magErr, title, "Time [JD]", yLabel, subtitle: subtitle);
+                    pngRangeUsed = null;
+                }
+                _pendingSiblingExport = null;
+            }
+            else
+            {
+                PlotExportService.ExportStellarVariabilityPng(pngPath, points, _magErr, title, "Time [JD]", yLabel, subtitle: subtitle);
+                pngRangeUsed = null;
+                _pendingSiblingExport = new PendingSiblingExport(name, _data.InputDirectory, modeLabel, points, _magErr.ToList(), title, yLabel, subtitle, pngPath, myRange);
+            }
             LastVariabilityPngPath = pngPath;
 
             // Excel report
@@ -336,7 +489,25 @@ public partial class ResultsViewModel : ViewModelBase
             };
             var excelPath = Path.Combine(dir, $"{name}_Report_{ts}.xlsx");
             ExcelExportService.Export(excelPath, _data.FilterCode, excelRows, plots,
-                _compStars.Stars.ToList(), _compStars.RejectedStars.ToList(), modeLabel, _crowdingFlags);
+                UsedComps(), _compStars.RejectedStars.ToList(),
+                _photometry.Mode == PhotometryMode.Aperture && !string.IsNullOrWhiteSpace(_photometry.LastSizingSummary)
+                    ? $"{modeLabel} ({_photometry.LastSizingSummary})" +
+                      (string.IsNullOrWhiteSpace(_photometry.LastSkyNote) ? "" : $"; {_photometry.LastSkyNote}")
+                    : modeLabel,
+                _crowdingFlags);
+
+            // Remember this mode's export so "Check vs AID" can vet its measured magnitude and
+            // stamp the comparison back into this PNG + Excel (keyed by mode → vets both this
+            // session). Measured median mirrors the vetting script's statistic.
+            _modeExports[modeLabel] = new ModeExport
+            {
+                Mode = modeLabel, Band = _data.FilterCode, Folder = dir!,
+                PngPath = pngPath, ExcelPath = excelPath,
+                Title = title, YLabel = yLabel, Subtitle = subtitle,
+                MeasuredMedian = MedianOf(expMag),
+                Points = points, MagErr = (double[])_magErr.Clone(),
+                Range = pngRangeUsed,
+            };
 
             int nCompFiles = 0;
             if (_photometry.PerCompSeries is { Count: > 0 } perComp)
@@ -463,7 +634,12 @@ public partial class ResultsViewModel : ViewModelBase
                 !CoordinateParser.TryParseDec(_data.TargetDecText, out var dec))
                 return null;
 
-            var files = FitsHeaderService.FindAllFits(_data.InputDirectory);
+            // Issue #61 — mark the field image at the PM-corrected target position (the same place
+            // the run measured it) when comp selection produced one; raw catalog position otherwise.
+            if (_compStars.TargetRaCorrected is { } corrRa) ra = corrRa;
+            if (_compStars.TargetDecCorrected is { } corrDec) dec = corrDec;
+
+            var files = FrameExclusionService.FindIncludedFits(_data.InputDirectory);   // issue #64
             if (files.Length == 0) return null;
 
             var hdr   = FitsHeaderService.Read(files[0]);
@@ -474,8 +650,9 @@ public partial class ResultsViewModel : ViewModelBase
             var tpx = WcsService.SkyToPixel(wcs, ra, dec);
             if (tpx is null) return null;
 
-            var comps = _compStars.Stars
-                .Select((s, i) => new FieldMarker(s.X, s.Y, $"C{i + 1}"))
+            var comps = _compStars.Rows
+                .Where(r => r.Selected && r.IsIncluded && r.Source is not null)
+                .Select(r => new FieldMarker(r.Source!.X, r.Source.Y, r.Label ?? ""))
                 .ToList();
             if (comps.Count == 0) return null;
 
@@ -515,8 +692,21 @@ public partial class ResultsViewModel : ViewModelBase
     [RelayCommand]
     private async Task ViewPng()
     {
-        if (LastVariabilityPngPath is null || ViewImageFunc is null) return;
-        await ViewImageFunc(LastVariabilityPngPath);
+        if (ViewImageFunc is null) return;
+
+        // Show every mode's Stellar Variability PNG from this session — both Aperture AND PSF Fit
+        // when both have been run — so they can be compared side by side. Falls back to the single
+        // most-recent PNG when only one mode (or none cached) is available.
+        var paths = _modeExports.Values
+            .OrderBy(m => m.Mode)
+            .Select(m => m.PngPath)
+            .Where(p => !string.IsNullOrEmpty(p) && File.Exists(p))
+            .ToList();
+        if (paths.Count == 0 && LastVariabilityPngPath is not null && File.Exists(LastVariabilityPngPath))
+            paths.Add(LastVariabilityPngPath);
+
+        foreach (var p in paths)
+            await ViewImageFunc(p);
     }
 
     /// <summary>Resets period-search results back to their pre-run state — called when the Data
@@ -524,6 +714,119 @@ public partial class ResultsViewModel : ViewModelBase
     /// or "View PNG" link left over from the previous one. Min/Max period range and Fold Period
     /// are left as-is (user-adjustable settings, not run output) — they self-correct on the next
     /// Run() regardless, via the existing auto-suggest-from-baseline logic.</summary>
+    private static double MedianOf(double[] v)
+    {
+        if (v.Length == 0) return double.NaN;
+        var s = (double[])v.Clone();
+        Array.Sort(s);
+        int n = s.Length;
+        return n % 2 == 1 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+    }
+
+    /// <summary>Vet the measured magnitude against the AAVSO International Database in the same
+    /// band — on demand (one network call), for every mode run this session — and stamp the
+    /// comparison into each run's PNG + Excel. Deliberately a button, not automatic, so a batch
+    /// never fires a query per target.</summary>
+    [RelayCommand]
+    private async Task CheckAid()
+    {
+        if (_modeExports.Count == 0)
+        {
+            AidVettingSummary = "Run a photometry pass first — nothing to vet yet.";
+            return;
+        }
+        var target = _data.TargetName;
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            AidVettingSummary = "No target name to look up in AID.";
+            return;
+        }
+
+        IsVettingAid = true;
+        AidVettingSummary = $"Querying AAVSO AID for {target} …";
+        try
+        {
+            var look = await AidVettingService.FetchAsync(target);
+            if (look.Error is not null)
+            {
+                AidVettingSummary = look.Error;
+                return;
+            }
+
+            double? tGMag = _compStars.TargetGMag, tBpRp = _compStars.TargetBpRp;
+
+            var sb = new StringBuilder();
+            foreach (var me in _modeExports.Values.OrderBy(m => m.Mode))
+            {
+                // AID same-band reference
+                string aidPart, aidStamp;
+                if (look.ByBand.TryGetValue(me.Band, out var br))
+                {
+                    double d = me.MeasuredMedian - br.Median;
+                    aidPart  = $"AID {br.Median:F3} (Δ {d:+0.000;-0.000}, N={br.N})";
+                    aidStamp = $"AID {me.Band} {br.Median:F3} (N={br.N}, {br.Observers} obs, range {br.Lo:F3}–{br.Hi:F3}); Δ {d:+0.000;-0.000}";
+                }
+                else
+                {
+                    string avail = look.AvailableBands.Count > 0 ? string.Join(", ", look.AvailableBands) : "none";
+                    aidPart  = $"AID: no {me.Band} data (has: {avail})";
+                    aidStamp = aidPart;
+                }
+
+                // Gaia catalog reference (transform the target's Gaia G+color to this band) — always
+                // available when the target had a Gaia match, so it covers bands AID has no data in.
+                string gaiaPart, gaiaStamp;
+                double? gm = GaiaBandTransform.ToBand(tGMag, tBpRp, me.Band);
+                if (gm is { } g)
+                {
+                    double dg = me.MeasuredMedian - g;
+                    gaiaPart  = $"Gaia→{me.Band} {g:F3} (Δ {dg:+0.000;-0.000})";
+                    gaiaStamp = $"Gaia→{me.Band} {g:F3} from G={tGMag:F2}/BP-RP={tBpRp:F2} (±~0.05); Δ {dg:+0.000;-0.000}";
+                }
+                else
+                {
+                    gaiaPart = gaiaStamp = tGMag is null
+                        ? "Gaia: no target match"
+                        : $"Gaia→{me.Band}: band not transformable";
+                }
+
+                sb.AppendLine($"{me.Mode}: {me.Band} median {me.MeasuredMedian:F3}  |  {aidPart}  |  {gaiaPart}");
+                StampExport(me, $"{me.Mode} median {me.MeasuredMedian:F3} {me.Band}  |  {aidStamp}  |  {gaiaStamp}");
+            }
+            AidVettingSummary = sb.ToString().TrimEnd();
+        }
+        catch (Exception ex)
+        {
+            AidVettingSummary = $"AID check failed: {ex.Message}";
+            SessionLogService.Write($"[Results] AID vetting failed: {ex}");
+        }
+        finally
+        {
+            IsVettingAid = false;
+        }
+    }
+
+    /// <summary>Re-renders a mode's already-written Stellar Variability PNG with the AID line
+    /// appended to its subtitle (same axes as the original), updates the Excel report, and drops
+    /// an AID_Vetting.txt alongside. Best-effort: a stamp failure is logged, never breaks the UI.</summary>
+    private void StampExport(ModeExport me, string aidLine)
+    {
+        try
+        {
+            PlotExportService.ExportStellarVariabilityPng(
+                me.PngPath, me.Points, me.MagErr, me.Title, "Time [JD]", me.YLabel,
+                subtitle: me.Subtitle + "\nAID vetting — " + aidLine, fixedRange: me.Range);
+            File.WriteAllText(Path.Combine(me.Folder, "AID_Vetting.txt"),
+                $"{me.Mode}  (band {me.Band})\n{aidLine}\n");
+            if (me.ExcelPath is not null && File.Exists(me.ExcelPath))
+                ExcelExportService.AppendAidVetting(me.ExcelPath, me.Mode, me.Band, aidLine);
+        }
+        catch (Exception ex)
+        {
+            SessionLogService.Write($"[Results] AID stamp failed for {me.Mode}: {ex.Message}");
+        }
+    }
+
     public void Clear()
     {
         Status                  = "Run Photometry first.";
@@ -538,6 +841,8 @@ public partial class ResultsViewModel : ViewModelBase
         PhaseFoldedLabels       = null;
         LastVariabilityPngPath  = null;
         CrowdingFlagsSummary    = "";
+        AidVettingSummary       = "";
+        _modeExports.Clear();
         _crowdingFlags = [];
         _jd      = [];
         _mag     = [];

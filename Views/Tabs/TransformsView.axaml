@@ -1,0 +1,155 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:VariLab.ViewModels"
+             xmlns:ctrl="using:VariLab.Views.Controls"
+             x:DataType="vm:TransformsViewModel"
+             x:Class="VariLab.Views.Tabs.TransformsView">
+
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="16" Spacing="12">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Transforms — color-term calibration" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Transforms — color-term calibration" HelpText="Your filter and camera don't match the standard passbands exactly, so a star's measured magnitude depends slightly on its color. The color term T corrects that.&#10;&#10;Generate: measure T once per telescope + camera + filter from frames of a star-rich field. VariLab compares many stars' instrumental magnitudes with Gaia DR3 synthetic standard magnitudes and fits standard − instrumental = ZP + T × (BP−RP).&#10;&#10;Add to Library keeps the calibration; the Results tab then applies the most recent one valid for the run's filter and date when you tick Apply color transformation.&#10;&#10;Save / Import Calibration File: share a calibration between computers or observers."/>
+            </StackPanel>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="Your filter and camera don't match the standard passbands exactly, so a star's measured magnitude depends a little on its color. The color term T of your setup corrects that. Generate it once per telescope + camera + filter from frames of a star-rich field (ideally 50+ unsaturated stars covering blue to red; a sparse target field gives a poor T). VariLab measures every usable field star, compares it with its standardized magnitude in your band from Gaia DR3 synthetic photometry, and fits: standard − instrumental = zero point + T × (Gaia BP−RP). Save the result to your library; the Results tab then applies it to runs in that filter (TRANS=YES) when 'Apply color transformation' is ticked. You can also save or import a calibration file to share a setup's calibration."/>
+
+            <!-- Where to calibrate -->
+            <Expander IsExpanded="True" HorizontalAlignment="Stretch">
+                <Expander.Header>
+                    <TextBlock Text="Where to calibrate: suggested fields and tips" FontWeight="SemiBold"/>
+                </Expander.Header>
+                <StackPanel Spacing="8">
+                    <TextBlock Classes="hint" TextWrapping="Wrap"
+                               Text="Gaia gives standard magnitudes for every star in any field, so a classic standard field isn't required. A good field has 50 or more unsaturated, well-separated stars at about G 10–16 with a wide range of color (BP−RP about 0.3 to 2.0). These well-known fields qualify. Coordinates are J2000 (open clusters: SIMBAD; Landolt fields: center of Landolt's standard stars, which spread over up to 1°). Best months are for evening observing. Select a coordinate to copy it."/>
+                    <!-- Suggested fields: a bordered table (header row, row separators, fixed columns) -->
+                    <Border BorderBrush="#4c566a" BorderThickness="1" CornerRadius="4" ClipToBounds="True" Margin="0,4,0,0">
+                        <StackPanel>
+                            <Border Background="#434c5e" Padding="10,6">
+                                <Grid ColumnDefinitions="204,156,144,180,*">
+                                    <TextBlock Grid.Column="0" Text="Field" FontSize="14.4" FontWeight="SemiBold"/>
+                                    <TextBlock Grid.Column="1" Text="RA (J2000)" FontSize="14.4" FontWeight="SemiBold"/>
+                                    <TextBlock Grid.Column="2" Text="Dec (J2000)" FontSize="14.4" FontWeight="SemiBold"/>
+                                    <TextBlock Grid.Column="3" Text="Best months" FontSize="14.4" FontWeight="SemiBold"/>
+                                    <TextBlock Grid.Column="4" Text="Why it's good" FontSize="14.4" FontWeight="SemiBold"/>
+                                </Grid>
+                            </Border>
+                            <ItemsControl ItemsSource="{Binding SuggestedFields}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:CalibrationField">
+                                        <Border BorderBrush="#3b4252" BorderThickness="0,1,0,0" Padding="10,5">
+                                            <Grid ColumnDefinitions="204,156,144,180,*">
+                                                <SelectableTextBlock Grid.Column="0" Text="{Binding Name}" FontSize="14.4" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                <SelectableTextBlock Grid.Column="1" Text="{Binding Ra}" FontSize="14.4" FontFamily="Consolas" VerticalAlignment="Center"/>
+                                                <SelectableTextBlock Grid.Column="2" Text="{Binding Dec}" FontSize="14.4" FontFamily="Consolas" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="3" Text="{Binding Months}" FontSize="14.4" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="4" Text="{Binding Why}" FontSize="14.4" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Classes="hint" TextWrapping="Wrap" Margin="0,4,0,0"
+                               Text="Field sources: Landolt SA fields, Landolt 1992 (AJ 104, 340); NGC 188 and NGC 7790, Stetson 2000 standard fields (PASP 112, 925); M67, Montgomery, Marschall &amp; Janes 1993 (AJ 106, 181). Standard magnitudes still come from Gaia DR3 synthetic photometry. User Guide refs [46]–[48]."/>
+
+                    <!-- Tips -->
+                    <Border BorderBrush="#4c566a" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,6,0,0">
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="Tips for calibration frames" FontSize="14.4" FontWeight="SemiBold" Margin="0,0,0,2"/>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="1." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="Use the same filter and camera settings (gain, binning) as your science frames, and give the calibration that setup's Setup ID."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="2." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="Image the field near the meridian (low airmass), on a clear night, in focus."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="3." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="Take 10 or more frames; VariLab uses the median of each star over the frames."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="4." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="Expose so the brightest stars you want are not saturated; S/N 50 or more is needed for a star to be used."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="5." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="For the Repeatability check, measure 3–5 of these fields, or one field on 3–5 nights, and add each to the library."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="6." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="With a small field of view, choose a Milky Way field (SA 110, NGC 7790, NGC 188) so enough stars fall in the frame."/></Grid>
+                            <Grid ColumnDefinitions="22,*" Margin="0,2"><TextBlock Text="7." FontSize="14.4" Foreground="#88c0d0"/><TextBlock Grid.Column="1" FontSize="14.4" TextWrapping="Wrap" Text="Your own target fields can work too, if they pass the checks — e.g. the outskirts of a globular cluster, not its crowded core."/></Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Expander>
+
+            <!-- Generate -->
+            <TextBlock Classes="h2" Text="Generate" Margin="0,6,0,0"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="Calibration frames:" VerticalAlignment="Center"/>
+                <Button Classes="toolbar" Content="Load Files" Command="{Binding LoadFilesCommand}"
+                        ToolTip.Tip="Pick individual plate-solved FITS frames (multi-select: Ctrl/Shift-click). Adds to what is already loaded — use it to choose a few frames from a large batch."/>
+                <Button Classes="toolbar" Content="Load Folder" Command="{Binding LoadFolderCommand}"
+                        ToolTip.Tip="Add every (non-excluded) FITS frame in a folder."/>
+                <Button Classes="toolbar" Content="Use Data Tab Folder" Command="{Binding UseDataTabFolderCommand}"
+                        ToolTip.Tip="Add every (non-excluded) FITS frame in the Data tab's frames folder."/>
+                <Button Classes="toolbar" Content="Remove Selected" Command="{Binding RemoveSelectedFileCommand}"
+                        IsEnabled="{Binding SelectedCalibrationFile, Converter={x:Static ObjectConverters.IsNotNull}}"
+                        ToolTip.Tip="Drop the frame selected in the list below."/>
+                <Button Classes="toolbar" Content="Clear" Command="{Binding ClearFilesCommand}"
+                        IsEnabled="{Binding HasCalibrationFiles}"
+                        ToolTip.Tip="Remove all loaded frames."/>
+            </StackPanel>
+            <ListBox ItemsSource="{Binding CalibrationFiles}" SelectedItem="{Binding SelectedCalibrationFile}"
+                     MaxHeight="130" IsVisible="{Binding HasCalibrationFiles}" FontFamily="Consolas">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:LoadedFileItem">
+                        <TextBlock Text="{Binding Name}" ToolTip.Tip="{Binding FullPath}"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Text="{Binding CalibrationFilesSummary}" FontFamily="Consolas" Foreground="#a3be8c" TextWrapping="Wrap"
+                       IsVisible="{Binding HasCalibrationFiles}"/>
+            <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto">
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="Filter:" VerticalAlignment="Center" Margin="0,4,10,4"/>
+                <ComboBox Grid.Row="0" Grid.Column="1" ItemsSource="{Binding FilterOptions}" SelectedItem="{Binding FilterCode}" Width="160" Margin="0,4,0,4"/>
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Setup ID:" VerticalAlignment="Center" Margin="0,4,10,4"/>
+                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding SetupId}" Margin="0,4,0,4"
+                         Watermark="e.g. C11-ASI183-V (telescope + camera + filter)"/>
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <TextBlock Text="Frames to measure (spread through the set):" VerticalAlignment="Center"/>
+                <NumericUpDown Value="{Binding MaxFrames}" Minimum="1" Maximum="50" Increment="1" FormatString="0" Width="120"/>
+                <Button Classes="primary" Content="Generate" Command="{Binding GenerateCommand}" IsEnabled="{Binding !IsRunning}"/>
+                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsVisible="{Binding IsRunning}"/>
+                <TextBlock Classes="hint" Text="{Binding ElapsedText, StringFormat='Elapsed: {0}'}" VerticalAlignment="Center"
+                           IsVisible="{Binding ElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+            <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+
+            <Border IsVisible="{Binding HasResult}" Background="#3b4252" BorderBrush="#4c566a" BorderThickness="1" CornerRadius="4" Padding="12,10">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="{Binding ResultText}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding WarningsText}" Foreground="#ebcb8b" TextWrapping="Wrap"
+                               IsVisible="{Binding WarningsText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+                    <ctrl:ScatterPlotControl Height="300" Points="{Binding FitPoints}" OverlayPoints="{Binding FitLine}"
+                                             Title="Standard − instrumental vs color (red = fitted color term; clipped stars not shown)"
+                                             XLabel="Gaia BP−RP" YLabel="Standard − instrumental (mag)"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,0">
+                        <TextBlock Text="Does the color term work for this setup?" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <ctrl:HelpButton HelpTitle="Validation checks" HelpText="The single-filter color-term method is used by large surveys (Palomar Transient Factory, Zwicky Transient Facility). These three checks show whether it also holds for your telescope, camera and filter.&#10;&#10;Linearity: fits a curve as well as a straight line. If the stars bend away from the line by more than 0.02 mag across the color range, one color term fits your setup only roughly; choose comps close in color to the target. The median leftover in four color groups is listed so you can see where it bends.&#10;&#10;Check stars: the stars are split into five groups. T is fitted on four groups and tested on the fifth, which it never saw, and this is repeated for each group. If the color term brings these check stars closer to their Gaia standard magnitudes than a zero point alone, the correction is real and not just fitting noise.&#10;&#10;Repeatability: compares T with earlier calibrations in your library for the same Setup ID and filter. Measure T on 3 to 5 different nights or fields; they should agree within 2σ. A larger difference points to a bad night (focus, cloud, wrong filter) or a changed setup.&#10;&#10;✓ = passed, ⚠ = problem, – = not tested yet (e.g. no earlier calibrations). The results are saved with the calibration (checks field) and written to the session log."/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding ChecksText}" TextWrapping="Wrap"/>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button Classes="primary" Content="Add to Library" Command="{Binding AddToLibraryCommand}"/>
+                        <Button Classes="toolbar" Content="Save Calibration File" Command="{Binding SaveCalFileCommand}"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- Library -->
+            <TextBlock Classes="h2" Text="Calibration library" Margin="0,10,0,0"/>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="The Results tab uses the most recent calibration for the run's filter that is valid on the observation date. Import a calibration file someone sent you, or remove an old one."/>
+            <ListBox ItemsSource="{Binding Library}" SelectedItem="{Binding SelectedCalibration}" MaxHeight="220">
+                <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:CalibrationItem">
+                        <TextBlock Text="{Binding Text}" FontFamily="Consolas"/>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button Classes="toolbar" Content="Import Calibration File" Command="{Binding ImportCalFileCommand}"/>
+                <Button Classes="toolbar" Content="Remove Selected" Command="{Binding RemoveSelectedCommand}"
+                        IsEnabled="{Binding SelectedCalibration, Converter={x:Static ObjectConverters.IsNotNull}}"/>
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

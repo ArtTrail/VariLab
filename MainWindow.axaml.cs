@@ -4,6 +4,7 @@ using Avalonia.Platform.Storage;
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using VariLab.Services;
 using VariLab.ViewModels;
 using VariLab.Views;
 
@@ -18,13 +19,28 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Title = $"VariLab v{AppVersion.Version}";
         AttributionText.Text = $"© Art Trail 2026  ·  VariLab v{AppVersion.Version}  ·  Comp-star selection via the Stone method (Geoff Stone)";
 
         Opened += async (_, _) =>
         {
             if (DataContext is MainWindowViewModel vm)
+            {
+                // Issue #34 — wire the single-run (Photometry tab) pre-run Sensor/Detector popup.
+                vm.Photometry.ConfirmSensorSettingsAsync = s => ShowSensorConfirmAsync(this, s);
+                // Issue #64 — Field Viewer (non-modal) from the Data / Comp Stars tabs.
+                vm.OpenFieldViewerFunc = fv => VariLab.Views.FieldViewerWindow.Show(this, fv);
+                // Batch Process: Setup Batch (Data tab) opens the Batch window; Configure Target
+                // switches this window to the Comp Stars tab and brings it forward.
+                vm.Batch.OpenWindowFunc = OpenBatchWindow;
+                vm.Batch.ShowMainTab = i => { vm.SelectedTabIndex = i; Activate(); };
+                vm.Batch.SaveBatchFilePicker = PickBatchSaveAsync;
+                vm.Batch.OpenBatchFilePicker = PickBatchOpenAsync;
+                // Issue #49 — first launch after an update: show What's New before the update
+                // check, so the run they just launched is explained before anything about the
+                // NEXT update is offered.
+                await MaybeShowWhatsNewAsync();
                 await vm.RunStartupUpdateCheckAsync();
+            }
         };
 
         // Issue #23 — warn before closing while Comp Stars or Photometry is still running, so an
@@ -102,6 +118,80 @@ public partial class MainWindow : Window
         return await dialog.ShowDialog<bool>(this);
     }
 
+    /// <summary>Issue #34 — pre-run Sensor/Detector summary popup. Shows the gain/read noise a run
+    /// will use and where each came from, flags any discrepancies, and lets the user opt out of
+    /// future popups (persisted). Returns true to proceed, false to abort the run.</summary>
+    internal async Task<bool> ShowSensorConfirmAsync(Window owner, SensorSettingsService.RunSummary s)
+    {
+        string line(string label, SensorSettingsService.ResolvedValue v, string unit) =>
+            $"{label}:  {v.Value:0.###} {unit}   ({v.Source})";
+
+        var body = new StackPanel { Spacing = 6 };
+        body.Children.Add(new TextBlock { Text = $"Active profile:  {s.ProfileName}", FontWeight = Avalonia.Media.FontWeight.SemiBold });
+        body.Children.Add(new TextBlock { Text = line("Gain", s.Gain, "e⁻/ADU") });
+        body.Children.Add(new TextBlock { Text = line("Read noise", s.ReadNoise, "e⁻") });
+
+        if (s.HasNotes)
+        {
+            body.Children.Add(new TextBlock { Text = "Notes:", Margin = new Avalonia.Thickness(0, 8, 0, 0), FontWeight = Avalonia.Media.FontWeight.SemiBold });
+            foreach (var note in new[] { s.Problem, s.Gain.Note, s.ReadNoise.Note })
+                if (!string.IsNullOrEmpty(note))
+                    body.Children.Add(new TextBlock { Text = $"  •  {note}", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        }
+
+        body.Children.Add(new TextBlock
+        {
+            Text = "These affect the reported uncertainties (error bars) only — not the magnitudes.",
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(0, 10, 0, 0),
+            Opacity = 0.75,
+        });
+
+        var dontShow = new CheckBox { Content = "Don't show this before future runs", Margin = new Avalonia.Thickness(0, 8, 0, 0) };
+        var proceed  = new Button { Content = "Run", MinWidth = 100, Classes = { "primary" }, HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center };
+        var cancel   = new Button { Content = "Cancel", MinWidth = 100, HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center };
+
+        var dialog = new Window
+        {
+            Title                 = "Sensor/Detector settings for this run",
+            Width                 = 460,
+            SizeToContent         = SizeToContent.Height,
+            CanResize             = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin  = new Avalonia.Thickness(28, 24, 28, 20),
+                Spacing = 14,
+                Children =
+                {
+                    body,
+                    dontShow,
+                    new StackPanel
+                    {
+                        Orientation = Avalonia.Layout.Orientation.Horizontal,
+                        HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+                        Spacing = 12,
+                        Children = { cancel, proceed },
+                    },
+                },
+            },
+        };
+
+        proceed.Click += (_, _) =>
+        {
+            if (dontShow.IsChecked == true)
+            {
+                // Issue #42 — mutate the shared instance and save it, rather than a fresh
+                // Load()'d copy that a stale view-model's later save could clobber back to true.
+                ConfigService.Current.ShowSettingsBeforeRun = false;
+                ConfigService.Save();
+            }
+            dialog.Close(true);
+        };
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(owner);
+    }
+
     internal async Task<string?> BrowseUpdateFolderAsync()
     {
         var defaultPath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -157,6 +247,42 @@ public partial class MainWindow : Window
         await dialog.ShowDialog(this);
     }
 
+    private void OnQuickStartClick(object? sender, RoutedEventArgs e)
+    {
+        var win = new Window
+        {
+            Title                 = "Quick Start",
+            Width                 = 780,
+            Height                = 760,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content               = new QuickStartView(),
+        };
+        win.Show(this);
+    }
+
+    private void OnPreviousVersionsClick(object? sender, RoutedEventArgs e)
+    {
+        Window? win = null;
+        var vm = new PreviousVersionViewModel
+        {
+            BrowseFolderFunc = BrowseUpdateFolderAsync,
+        };
+        vm.CloseCallback = () => win?.Close();
+
+        win = new Window
+        {
+            Title                 = "Previous Versions",
+            Width                 = 620,
+            Height                = 460,
+            MinWidth              = 480,
+            MinHeight             = 360,
+            CanResize             = true,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content               = new PreviousVersionView { DataContext = vm },
+        };
+        win.Show(this);
+    }
+
     private void OnUserGuideClick(object? sender, RoutedEventArgs e)
     {
         var win = new Window
@@ -170,6 +296,44 @@ public partial class MainWindow : Window
         win.Show(this);
     }
 
+    /// <summary>Help → Save User Guide as PDF: copies the PDF shipped next to the app
+    /// (Docs/VariLab_User_Guide.pdf, built from USER_GUIDE.md by tools/build_userguide_pdf.py)
+    /// to where the user chooses, then opens it.</summary>
+    private async void OnUserGuidePdfClick(object? sender, RoutedEventArgs e)
+    {
+        var src = System.IO.Path.Combine(AppContext.BaseDirectory, "Docs", "VariLab_User_Guide.pdf");
+        if (!System.IO.File.Exists(src))
+        {
+            await new Window
+            {
+                Title = "User Guide PDF", Width = 420, Height = 140, CanResize = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = new TextBlock { Text = "The PDF User Guide is missing from this installation. Help → User Guide shows the same guide inside VariLab.",
+                                          TextWrapping = Avalonia.Media.TextWrapping.Wrap, Margin = new Avalonia.Thickness(16) },
+            }.ShowDialog(this);
+            return;
+        }
+        try
+        {
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title             = "Save User Guide as PDF",
+                SuggestedFileName = $"VariLab_User_Guide_{AppVersion.Version}.pdf",
+                DefaultExtension  = "pdf",
+                FileTypeChoices   = new List<FilePickerFileType> { new("PDF files") { Patterns = ["*.pdf"] } },
+            });
+            var dest = file?.Path.LocalPath;
+            if (string.IsNullOrEmpty(dest)) return;
+            System.IO.File.Copy(src, dest, overwrite: true);
+            SessionLogService.Write($"[Help] User Guide PDF saved to {dest}");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dest) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            SessionLogService.Write($"[Help] saving the User Guide PDF failed: {ex.Message}");
+        }
+    }
+
     private void OnRevisionHistoryClick(object? sender, RoutedEventArgs e)
     {
         var win = new Window
@@ -181,6 +345,76 @@ public partial class MainWindow : Window
             Content               = new RevisionHistoryView(),
         };
         win.Show(this);
+    }
+
+    /// <summary>Issue #49 — on the first launch after a version update, show the Revision History
+    /// once as a "What's New" popup (its newest version is at the top). Tracked per version via
+    /// AppConfig.LastWhatsNewVersion so it shows exactly once per new version, and never on a
+    /// brand-new install (nor on the first run of the version that introduced this — there's no
+    /// prior version on record to compare against yet).</summary>
+    private async Task MaybeShowWhatsNewAsync()
+    {
+        var cfg = ConfigService.Current;
+        var current = AppVersion.Version;
+        bool show = !string.IsNullOrEmpty(cfg.LastWhatsNewVersion) && cfg.LastWhatsNewVersion != current;
+
+        if (cfg.LastWhatsNewVersion != current)
+        {
+            cfg.LastWhatsNewVersion = current;
+            ConfigService.Save();
+        }
+        if (!show) return;
+
+        // Show ONLY this version's entry (not the whole history) — same single source as the
+        // Revision History window (Services/RevisionHistoryData). If there's no entry for the
+        // current version, there's nothing new to announce.
+        var entry = System.Array.Find(RevisionHistoryData.All, e => e.Version == current);
+        if (entry is null) return;
+
+        var header = new TextBlock
+        {
+            Text    = $"What's New in VariLab v{current}",
+            Classes = { "h2" },
+            Margin  = new Avalonia.Thickness(32, 20, 32, 0),
+        };
+        DockPanel.SetDock(header, Dock.Top);
+
+        var body = new StackPanel { Spacing = 8, Margin = new Avalonia.Thickness(32, 12, 32, 24) };
+        foreach (var bullet in entry.Bullets)
+            body.Children.Add(new TextBlock { Text = bullet, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+
+        var scroller = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility   = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            Content                       = body,
+        };
+
+        var ok = new Button
+        {
+            Content                    = "OK",
+            MinWidth                   = 90,
+            Classes                    = { "primary" },
+            HorizontalAlignment        = Avalonia.Layout.HorizontalAlignment.Right,
+            HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+            Margin                     = new Avalonia.Thickness(0, 8, 24, 14),
+        };
+        DockPanel.SetDock(ok, Dock.Bottom);
+
+        var win = new Window
+        {
+            Title                 = $"What's New in VariLab v{current}",
+            Width                 = 800,
+            Height                = 640,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new DockPanel
+            {
+                LastChildFill = true,
+                Children      = { header, ok, scroller },
+            },
+        };
+        ok.Click += (_, _) => win.Close();
+        await win.ShowDialog(this);
     }
 
     private void OnBugReportClick(object? sender, RoutedEventArgs e)
@@ -206,28 +440,97 @@ public partial class MainWindow : Window
         var win = new Window
         {
             Title                 = "About VariLab",
-            Width                 = 520,
-            SizeToContent         = SizeToContent.Height,
-            CanResize             = false,
+            Width                 = 560,
+            Height                = 720,
+            MinWidth              = 420,
+            MinHeight             = 400,
+            CanResize             = true,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Content               = new AboutView(),
         };
         win.Show(this);
     }
 
-    private void OnBatchProcessClick(object? sender, RoutedEventArgs e)
+    // ── Automator (Tools menu). One instance for the session, so it stays armed (and keeps
+    //    processing) after its window is closed; reopening the window shows its state. ──
+    private AutomatorViewModel? _automator;
+    private Window? _automatorWindow;
+    private int _automatorPlotStep;
+
+    private void OnAutomatorClick(object? sender, RoutedEventArgs e)
     {
-        var batchVm = new BatchViewModel();
+        if (_automatorWindow is not null) { _automatorWindow.Activate(); return; }
+        _automator ??= new AutomatorViewModel { ShowPlotFunc = ShowAutomatorPlotAsync };
+        var win = new Window
+        {
+            Title = "Automator",
+            Width = 760, Height = 860, MinWidth = 680, MinHeight = 600, CanResize = true,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new AutomatorView { DataContext = _automator },
+        };
+        _automator.CloseCallback = () => win.Close();
+        win.Closed += (_, _) => _automatorWindow = null;
+        _automatorWindow = win;
+        win.Show(this);
+    }
+
+    /// <summary>Automator "pop up the result plots": a cascaded preview window per plot.</summary>
+    private Task ShowAutomatorPlotAsync(string path)
+    {
+        try
+        {
+            var bmp = new Avalonia.Media.Imaging.Bitmap(path);
+            int step = _automatorPlotStep++ % 10;
+            var w = new Window
+            {
+                Title = System.IO.Path.GetFileName(path),
+                Width = Math.Min(bmp.PixelSize.Width / 2.0 + 40, 700),
+                Height = Math.Min(bmp.PixelSize.Height / 2.0 + 60, 520),
+                Content = new ScrollViewer { Content = new Image { Source = bmp, Stretch = Avalonia.Media.Stretch.Uniform } },
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Position = new Avalonia.PixelPoint(Position.X + 60 + step * 32, Position.Y + 60 + step * 32),
+            };
+            w.Show(this);
+        }
+        catch (Exception ex) { SessionLogService.Write($"[Automator] Could not open plot '{path}': {ex.Message}"); }
+        return Task.CompletedTask;
+    }
+
+    private Window? _batchWindow;
+
+    /// <summary>Opens the Batch window (Data tab → Setup Batch), or brings it forward if it's
+    /// already open. Non-modal, so the tabs stay usable while targets are configured.</summary>
+    private void OpenBatchWindow()
+    {
+        if (DataContext is not MainWindowViewModel mvm) return;
+        if (_batchWindow is not null) { _batchWindow.Activate(); return; }
+        var batchVm = mvm.Batch;
         Window? win = null;
         bool batchForceClose = false;
+        // Tall enough to show the target list, the Auto-target options and the log without
+        // scrolling (at 820 the options sat below the fold), but never taller than the screen.
+        double batchHeight = 1180;
+        var scr = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+        if (scr is not null) batchHeight = Math.Min(batchHeight, scr.WorkingArea.Height / scr.Scaling - 40);
         win = new Window
         {
             Title                 = "Batch Process",
-            Width                 = 900,
-            Height                = 950,
+            Width                 = 1000,
+            Height                = Math.Max(560, batchHeight),
+            // Issue #35: resizable again (the earlier freeze workaround backfired — 950px was too
+            // short on macOS, and non-resizable meant Start couldn't be reached). BatchView now
+            // keeps the action bar and log in their own always-visible Grid rows and scrolls only
+            // the form, so no height causes overlap; MinHeight just stops it being dragged below
+            // the point where the form scroller has any room to work.
+            CanResize             = true,
+            MinWidth              = 720,
+            MinHeight             = 560,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Content               = new BatchView { DataContext = batchVm },
         };
+
+        // Issue #34 — pre-run Sensor/Detector popup for the batch, owned by the batch window.
+        batchVm.ConfirmSensorSettingsAsync = s => ShowSensorConfirmAsync(win!, s);
 
         // Issue #23 — same close-while-running guard as the main window, for the batch window.
         win.Closing += async (_, ce) =>
@@ -245,7 +548,47 @@ public partial class MainWindow : Window
                 win?.Close();
             }
         };
+        win.Closed += (_, _) => { _batchWindow = null; batchVm.EndConfiguring(); };
 
+        _batchWindow = win;
+        win.Show(this);
+    }
+
+    private async Task<string?> PickBatchSaveAsync(string suggested)
+    {
+        var f = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "Save batch setup", SuggestedFileName = suggested, DefaultExtension = "json",
+            FileTypeChoices = [new FilePickerFileType("VariLab batch setup") { Patterns = ["*.json"] }],
+        });
+        return f?.TryGetLocalPath();
+    }
+
+    private async Task<string?> PickBatchOpenAsync()
+    {
+        var r = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Open batch setup", AllowMultiple = false,
+            FileTypeFilter = [new FilePickerFileType("VariLab batch setup") { Patterns = ["*.json"] }],
+        });
+        return r.Count > 0 ? r[0].TryGetLocalPath() : null;
+    }
+
+    private void OnSettingsClick(object? sender, RoutedEventArgs e)
+    {
+        Window? win = null;
+        var settingsVm = new SettingsViewModel();
+        settingsVm.CloseCallback = () => win?.Close();
+
+        win = new Window
+        {
+            Title                 = "Settings",
+            Width                 = 620,
+            SizeToContent         = SizeToContent.Height,
+            CanResize             = true,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content               = new SettingsView { DataContext = settingsVm },
+        };
         win.Show(this);
     }
 

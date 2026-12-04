@@ -19,8 +19,6 @@ public partial class BatchView : UserControl
         {
             if (DataContext is BatchViewModel vm)
             {
-                vm.FolderPickerFunc = PickFolderAsync;
-                vm.FilePickerFunc   = PickFileAsync;
                 vm.ShowPlotFunc     = ShowPlotAsync;
 
                 // Log is a plain string rebuilt via "+=", not an appendable log control, so the

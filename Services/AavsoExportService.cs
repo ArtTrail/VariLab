@@ -8,8 +8,8 @@ namespace VariLab.Services;
 /// <summary>
 /// Writes the AAVSO Extended Format for ensemble differential photometry.
 /// Format per exotic-proto's PHOTOMETRY_ROADMAP.md section 4.
-/// TRANS is always "NO" — VariLab does not yet compute transformation coefficients
-/// (see roadmap section 3, lower priority than differential photometry itself).
+/// TRANS is "NO" unless a transformation (color-term) correction was applied (issue #38).
+/// The file is pipe-delimited and ASCII-only (issue #71) so it passes AAVSO WebObs validation.
 /// CNAME="ENSEMBLE" is AAVSO's documented convention for ensemble comparison-star
 /// photometry, where no single comp star name/magnitude applies. Since the Extended
 /// Format record only carries the ensemble average (no per-comp fields), AAVSO's own
@@ -26,8 +26,7 @@ public static class AavsoExportService
     /// sourced from Gaia/APASS/GSPC only (no AUID) are identified by Gaia DR3 source ID —
     /// a globally unique, publicly cross-referenceable catalog ID, in the same spirit AAVSO's
     /// own guidance already endorses using APASS/VizieR-sourced comps when no VSP chart exists.
-    /// Semicolons (not commas) separate entries so the NOTES value can't be mistaken for
-    /// additional CSV columns given #DELIM=,
+    /// Semicolons separate entries (the file itself is pipe-delimited since issue #71).
     /// </summary>
     public static string BuildCompNotes(IReadOnlyList<GaiaCompService.CompStarInfo> comps)
     {
@@ -36,6 +35,9 @@ public static class AavsoExportService
         var labels = comps.Select(c =>
             !string.IsNullOrWhiteSpace(c.Auid) ? c.Auid! :
             !string.IsNullOrWhiteSpace(c.GaiaId) ? $"GAIA DR3 {c.GaiaId}" :
+            // Issue #64 — a comp the user added on the image: identify it by position
+            c.CatalogSource == "Manual" || c.MagSource == "manual"
+                ? $"manual RA {c.Ra.ToString("F5", CultureInfo.InvariantCulture)} Dec {c.Dec.ToString("F5", CultureInfo.InvariantCulture)} mag {(c.Mag ?? double.NaN).ToString("F3", CultureInfo.InvariantCulture)}" :
             "unlabeled");
 
         return $"Ensemble comps: {string.Join("; ", labels)}";
@@ -98,46 +100,100 @@ public static class AavsoExportService
     public static string ToAavsoFilterCode(string filterCode) =>
         AavsoFilterMap.GetValueOrDefault(filterCode, filterCode);
 
+    /// <summary>Field delimiter for the exported file. Issue #71: the NOTES field legitimately
+    /// contains commas (crowding flags, sensor summary), which collided with "#DELIM=," and made
+    /// AAVSO WebObs see ~18 columns instead of 15. A pipe never occurs in VariLab's notes, and is
+    /// one of the delimiters AAVSO's Extended Format accepts; an AAVSO-accepted submission was
+    /// produced with exactly this change (2026-10-24).</summary>
+    public const char Delimiter = '|';
+
+    /// <summary>Issue #71: AAVSO expects plain ASCII. Replaces typographic punctuation VariLab's
+    /// own notes use (em/en dash, curly quotes, arrows, plus-minus, Greek letters) with ASCII
+    /// equivalents, strips any other non-ASCII character, and replaces the delimiter itself so a
+    /// field can never split a record.</summary>
+    public static string ToAavsoAscii(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new StringBuilder(text.Length);
+        foreach (char ch in text)
+        {
+            switch (ch)
+            {
+                case '\u2014': sb.Append("--"); break;                  // em dash
+                case '\u2013': case '\u2212': sb.Append('-'); break;    // en dash, minus sign
+                case '\u2018': case '\u2019': sb.Append('\''); break;
+                case '\u201C': case '\u201D': sb.Append('"'); break;
+                case '\u2192': sb.Append("->"); break;                  // right arrow
+                case '\u00B1': sb.Append("+/-"); break;
+                case '\u00D7': sb.Append('x'); break;
+                case '\u2026': sb.Append("..."); break;
+                case '\u00B0': sb.Append(" deg"); break;
+                case '\u03B4': sb.Append("delta"); break;
+                case '\u0394': sb.Append("Delta"); break;
+                case '\u03C3': sb.Append("sigma"); break;
+                case '\r': case '\n': case '\t': sb.Append(' '); break;
+                default:
+                    if (ch == Delimiter) sb.Append('/');
+                    else if (ch >= 32 && ch < 127) sb.Append(ch);
+                    break;                                              // other non-ASCII: dropped
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <param name="transformed">Issue #38: true when the magnitudes have had a transformation
+    /// (color-term) correction applied; writes TRANS=YES. Default false = TRANS=NO, unchanged.</param>
+    /// <param name="group">AAVSO GROUP field (e.g. a campaign ID); null/blank = "na".</param>
     public static string Build(
         string starName,
         string observerCode,
         string filterCode,
         string softwareName,
         IReadOnlyList<ExportRow> rows,
-        string? notes = null)
+        string? notes = null,
+        bool transformed = false,
+        string? group = null)
     {
-        string aavsoFilterCode = ToAavsoFilterCode(filterCode);
-        string notesField = string.IsNullOrWhiteSpace(notes) ? "na" : notes;
+        string aavsoFilterCode = ToAavsoAscii(ToAavsoFilterCode(filterCode));
+        string notesField = string.IsNullOrWhiteSpace(notes) ? "na" : ToAavsoAscii(notes);
+        string groupField = string.IsNullOrWhiteSpace(group) ? "na" : ToAavsoAscii(group).Trim();
+        string nameField  = string.IsNullOrWhiteSpace(starName) ? "na" : ToAavsoAscii(starName).Trim();
+        string d = Delimiter.ToString();
         var sb = new StringBuilder();
         sb.AppendLine("#TYPE=Extended");
-        sb.AppendLine($"#OBSCODE={(string.IsNullOrWhiteSpace(observerCode) ? "na" : observerCode)}");
-        sb.AppendLine($"#SOFTWARE={softwareName}");
-        sb.AppendLine("#DELIM=,");
+        sb.AppendLine($"#OBSCODE={(string.IsNullOrWhiteSpace(observerCode) ? "na" : ToAavsoAscii(observerCode).Trim())}");
+        sb.AppendLine($"#SOFTWARE={ToAavsoAscii(softwareName)}");
+        sb.AppendLine($"#DELIM={d}");
         sb.AppendLine("#DATE=JD");
         sb.AppendLine("#OBSTYPE=CCD");
-        sb.AppendLine("#NAME,DATE,MAG,MERR,FILT,TRANS,MTYPE,CNAME,CMAG,KNAME,KMAG,AMASS,GROUP,CHART,NOTES");
+        sb.AppendLine("#" + string.Join(d, "NAME", "DATE", "MAG", "MERR", "FILT", "TRANS", "MTYPE", "CNAME",
+                                        "CMAG", "KNAME", "KMAG", "AMASS", "GROUP", "CHART", "NOTES"));
 
         foreach (var r in rows)
         {
             string amass = r.Airmass.HasValue ? r.Airmass.Value.ToString("F2", CultureInfo.InvariantCulture) : "na";
-            sb.AppendLine(string.Join(",",
-                string.IsNullOrWhiteSpace(starName) ? "na" : starName,
+            sb.AppendLine(string.Join(d,
+                nameField,
                 r.Jd.ToString("F5", CultureInfo.InvariantCulture),
                 r.Mag.ToString("F3", CultureInfo.InvariantCulture),
                 r.MagErr.ToString("F3", CultureInfo.InvariantCulture),
                 aavsoFilterCode,
-                "NO",           // TRANS — no transformation coefficients applied
+                transformed ? "YES" : "NO",   // TRANS
                 "STD",          // MTYPE
                 "ENSEMBLE",     // CNAME
                 "na",           // CMAG
                 "na",           // KNAME
                 "na",           // KMAG
                 amass,
-                "na",           // GROUP
+                groupField,     // GROUP
                 "na",           // CHART
                 notesField));   // NOTES
         }
 
         return sb.ToString();
     }
+
+    /// <summary>Writes an export produced by <see cref="Build"/> as plain ASCII (issue #71).</summary>
+    public static void WriteFile(string path, string text) =>
+        System.IO.File.WriteAllText(path, text, Encoding.ASCII);
 }

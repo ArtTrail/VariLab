@@ -1,4 +1,14 @@
-astropy>=7.2
-photutils>=2.3
-numpy
-scipy
+# PSF-fit engine dependencies — version-pinned to guard against a breaking auto-upgrade on a
+# fresh install or reinstall (issue #57).
+#
+# Tested-good combo (2026-09, Python 3.13): astropy 8.0.1, photutils 3.0.0, numpy 2.5.2,
+# scipy 1.18.0. Upper bounds cap the next MAJOR of each (untested here). In particular
+# photutils is capped below 4.0: that release removes API the engine calls and is unverified
+# against it. photutils>=3.0 is REQUIRED — the engine uses the 3.0 'local_bkg_estimator'
+# keyword (renamed from the pre-3.0 'localbkg_estimator'); it still falls back to the old name
+# if an older photutils is somehow present, but a fresh install should get 3.x.
+astropy>=7.2,<9
+photutils>=3.0,<4
+astroquery<0.5
+numpy>=1.26,<3
+scipy>=1.11,<2

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -11,7 +12,15 @@ using System.Threading.Tasks;
 
 namespace VariLab.Services;
 
-public record UpdateInfo(string Version, string AssetName, string DownloadUrl);
+/// <summary>A newer release. <see cref="SignatureUrl"/> is the detached ECDSA signature
+/// (<c>&lt;asset&gt;.sig</c>) when the release publishes one — present only for the Windows
+/// Setup .exe self-update path, null otherwise.</summary>
+public record UpdateInfo(string Version, string AssetName, string DownloadUrl, string? SignatureUrl = null);
+
+/// <summary>One published release, for the "Previous Versions" picker. <see cref="HasAsset"/> is
+/// false when the release has no downloadable asset for the current platform (shown grayed, not
+/// downloadable).</summary>
+public record ReleaseInfo(string Version, string Released, string AssetName, string DownloadUrl, bool HasAsset);
 
 /// <summary>Checks GitHub Releases for a newer VariLab version — same pattern as TransitLab's
 /// own UpdateService. The plain zip/dmg path (CheckAsync) works on all platforms; the Windows
@@ -21,6 +30,13 @@ public record UpdateInfo(string Version, string AssetName, string DownloadUrl);
 public static class UpdateService
 {
     private const string AllApiUrl = "https://api.github.com/repos/ArtTrail/VariLab/releases";
+
+    // SPKI (base64) of the ECDSA P-256 public key whose private half signs release installers.
+    // The private key lives OFFLINE at C:\Users\Art\.varilab-signing\varilab_signing.pem and never
+    // enters the repo/mirror. Generated + signed with the SignRelease tool (SignRelease\Program.cs);
+    // verifier below must match its DSASignatureFormat.Rfc3279DerSequence + SHA-256 pair.
+    private const string SigningPublicKeyB64 =
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3a+/LNPNhZPbcgA4dP89OyeukBvO5rJ7XIRq05nsc2nXJHIL6Zwf6lozqSUDqXHerJVy5D8evxknSQcU11YfNg==";
 
     private static readonly HttpClient Http = new()
     {
@@ -100,17 +116,50 @@ public static class UpdateService
             var assets = root?["assets"]?.AsArray();
             if (assets is null) return null;
 
+            // First pass: collect every asset's download URL by name, so the Setup .exe can be
+            // paired with its detached "<exe>.sig" regardless of the order GitHub lists them.
+            var urlByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var asset in assets)
             {
-                var name = asset?["name"]?.GetValue<string>() ?? "";
-                var url  = asset?["browser_download_url"]?.GetValue<string>() ?? "";
+                var name = asset?["name"]?.GetValue<string>();
+                var url  = asset?["browser_download_url"]?.GetValue<string>();
+                if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
+                    urlByName[name] = url;
+            }
+
+            foreach (var (name, url) in urlByName)
+            {
                 if (name.StartsWith("VariLab-Setup-", StringComparison.OrdinalIgnoreCase) &&
                     name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    return new UpdateInfo(latestVersion, name, url);
+                {
+                    urlByName.TryGetValue(name + ".sig", out var sigUrl);
+                    return new UpdateInfo(latestVersion, name, url, sigUrl);
+                }
             }
         }
         catch { }
         return null;
+    }
+
+    /// <summary>Verifies a downloaded installer against its detached signature using the embedded
+    /// public key — SHA-256 of the file, ECDSA-P256, DER (Rfc3279DerSequence), matching the
+    /// SignRelease tool. Returns false on any failure (bad signature, download error, tampering)
+    /// so the caller can refuse to launch an unverified installer.</summary>
+    public static async Task<bool> VerifyInstallerAsync(string installerPath, string signatureUrl, CancellationToken ct = default)
+    {
+        try
+        {
+            byte[] hash;
+            await using (var fs = File.OpenRead(installerPath))
+                hash = await SHA256.HashDataAsync(fs, ct);
+
+            var sig = await Http.GetByteArrayAsync(signatureUrl, ct);
+
+            using var ec = ECDsa.Create();
+            ec.ImportSubjectPublicKeyInfo(Convert.FromBase64String(SigningPublicKeyB64), out _);
+            return ec.VerifyHash(hash, sig, DSASignatureFormat.Rfc3279DerSequence);
+        }
+        catch { return false; }
     }
 
     /// <summary>True when this running instance is an Inno-managed install (installer\VariLab.iss)
@@ -196,5 +245,64 @@ public static class UpdateService
         if (!Version.TryParse(latest,  out var l)) return false;
         if (!Version.TryParse(current, out var c)) return false;
         return l > c;
+    }
+
+    /// <summary>Short platform id for the Previous Versions window's "Platform:" label — purely
+    /// cosmetic. Actual per-platform asset matching uses <see cref="MatchesThisPlatform"/>, which
+    /// knows VariLab's own (non-uniform) asset-naming scheme.</summary>
+    public static string GetPlatformId()
+    {
+        if (OperatingSystem.IsWindows()) return "Windows (win-x64)";
+        if (OperatingSystem.IsMacOS())
+            return System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                == System.Runtime.InteropServices.Architecture.Arm64 ? "macOS (osx-arm64)" : "macOS (osx-x64)";
+        return "Linux (linux-x64)";
+    }
+
+    /// <summary>Every published VariLab release (newest first), each paired with its asset for the
+    /// current platform when one exists — backs the Previous Versions picker. Non-app release tags
+    /// (should this repo ever host any) are filtered out by <see cref="AppVersionTagPattern"/>.</summary>
+    public static async Task<List<ReleaseInfo>> GetAllReleasesAsync(CancellationToken ct = default)
+    {
+        var result = new List<ReleaseInfo>();
+        try
+        {
+            var json  = await Http.GetStringAsync(AllApiUrl, ct);
+            var array = JsonNode.Parse(json)?.AsArray();
+            if (array is null) return result;
+
+            foreach (var release in array)
+            {
+                var tag = release?["tag_name"]?.GetValue<string>();
+                if (tag is null || !AppVersionTagPattern.IsMatch(tag)) continue;
+
+                var version  = tag.TrimStart('v');
+                var rawDate  = release?["published_at"]?.GetValue<string>() ?? "";
+                var released = DateTime.TryParse(rawDate, out var dt) ? dt.ToString("yyyy-MM-dd") : rawDate;
+
+                var assets = release?["assets"]?.AsArray();
+                string assetName = "", downloadUrl = "";
+                bool hasAsset = false;
+                if (assets is not null)
+                {
+                    foreach (var asset in assets)
+                    {
+                        var name = asset?["name"]?.GetValue<string>() ?? "";
+                        var url  = asset?["browser_download_url"]?.GetValue<string>() ?? "";
+                        if (MatchesThisPlatform(name))
+                        {
+                            assetName   = name;
+                            downloadUrl = url;
+                            hasAsset    = true;
+                            break;
+                        }
+                    }
+                }
+
+                result.Add(new ReleaseInfo(version, released, assetName, downloadUrl, hasAsset));
+            }
+        }
+        catch { }
+        return result;
     }
 }

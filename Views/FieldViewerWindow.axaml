@@ -1,0 +1,105 @@
+﻿<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:VariLab.ViewModels"
+        xmlns:dg="using:Avalonia.Controls"
+        xmlns:ctrl="using:VariLab.Views.Controls"
+        x:Class="VariLab.Views.FieldViewerWindow"
+        x:DataType="vm:FieldViewerViewModel"
+        Title="Field Viewer"
+        Width="1400" Height="900" MinWidth="900" MinHeight="560"
+        WindowStartupLocation="CenterOwner">
+
+    <DockPanel Margin="12">
+
+        <!-- Scan / exclusion controls (TransitLab Image Analysis style) -->
+        <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <ctrl:HelpButton HelpTitle="Field Viewer" HelpText="Left: every frame in the folder. Scan Frames measures each frame's sky background; frames more than the chosen σ above the median (clouds, twilight, moonlight), unreadable or not plate-solved are flagged, and Exclude Flagged excludes them. Excluded frames are skipped by photometry; the files are never moved.&#10;&#10;Right: the selected frame. Scroll to zoom; hold the right mouse button and drag to pan. Black/White are set relative to each frame's sky level, so a setting looks the same on every frame; Auto Stretch resets them. Play steps through the frames.&#10;&#10;Markers: yellow = target, green = comps in use, orange = comps you excluded, gray = candidates rejected on the image check, dashed red = alternate comps (in the comp search's brightness range but not used). Hover over any marker for its catalog data and, for alternate comps, why it wasn't used.&#10;&#10;Click to: turn on Pick Target to set the target by clicking it, or Edit Comps to include/exclude a comp or add a star as a comp. With both off, clicking does nothing.&#10;&#10;If you exclude the frame the comps were chosen on, run Comp Stars again."/>
+                <Button Classes="primary" Content="Scan Frames" Command="{Binding ScanFramesCommand}" IsEnabled="{Binding !IsScanning}"/>
+                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelScanCommand}" IsVisible="{Binding IsScanning}"/>
+                <TextBlock Text="Flag" VerticalAlignment="Center"/>
+                <NumericUpDown Value="{Binding FlagSigma}" Minimum="1" Maximum="10" Increment="0.5" FormatString="0.0" Width="120"/>
+                <TextBlock Text="σ above median background" VerticalAlignment="Center"/>
+                <Button Classes="toolbar" Content="Exclude Flagged" Command="{Binding ExcludeFlaggedCommand}"/>
+                <Button Classes="toolbar" Content="Restore All" Command="{Binding RestoreAllCommand}"/>
+            </StackPanel>
+            <TextBlock Classes="hint" Text="{Binding ScanStatus}" TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding ExclusionSummary}" FontWeight="SemiBold"/>
+        </StackPanel>
+
+        <Grid ColumnDefinitions="560,5,*">
+
+            <!-- Frame list -->
+            <dg:DataGrid x:Name="FrameGrid" Grid.Column="0" ItemsSource="{Binding Frames}" SelectedItem="{Binding SelectedFrame}"
+                         AutoGenerateColumns="False" CanUserSortColumns="False" GridLinesVisibility="Horizontal">
+                <dg:DataGrid.Columns>
+                    <dg:DataGridTemplateColumn Header="Excl" Width="70">
+                        <dg:DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate x:DataType="vm:FrameRow">
+                                <CheckBox IsChecked="{Binding IsExcluded, Mode=TwoWay}" HorizontalAlignment="Center"
+                                          ToolTip.Tip="Excluded frames are skipped by photometry. The file is not moved or changed."/>
+                            </DataTemplate>
+                        </dg:DataGridTemplateColumn.CellTemplate>
+                    </dg:DataGridTemplateColumn>
+                    <dg:DataGridTextColumn Header="Frame"      Binding="{Binding Name, Mode=OneWay}" Width="*" IsReadOnly="True"/>
+                    <dg:DataGridTextColumn Header="Background" Binding="{Binding Background, Mode=OneWay}" Width="110" IsReadOnly="True"/>
+                    <dg:DataGridTextColumn Header="Status"     Binding="{Binding Status, Mode=OneWay}" Width="150" IsReadOnly="True"/>
+                </dg:DataGrid.Columns>
+            </dg:DataGrid>
+
+            <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="#4c566a"/>
+
+            <!-- Viewer -->
+            <DockPanel Grid.Column="2" Margin="8,0,0,0">
+                <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
+                    <StackPanel Orientation="Horizontal" Spacing="14">
+                        <TextBlock Text="Click to:" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                        <ToggleButton Content="Pick Target" IsChecked="{Binding ModePickTarget}"
+                                      ToolTip.Tip="When on, clicking a star makes it the target. Click again to turn off."/>
+                        <ToggleButton Content="Edit Comps"  IsChecked="{Binding ModeEditComps}"
+                                      ToolTip.Tip="When on, clicking a star includes/excludes or adds a comparison star. Click again to turn off."/>
+                        <CheckBox Content="Show alt comps" IsChecked="{Binding ShowOtherStars}" VerticalAlignment="Center"
+                                  ToolTip.Tip="Dashed red circles: alternate comps, i.e. stars in the comp search's brightness range that weren't used. Hover for their data and why they weren't chosen."/>
+                        <Button x:Name="FitBtn" Classes="toolbar" Content="Fit"/>
+                        <Button x:Name="OneToOneBtn" Classes="toolbar" Content="1:1"/>
+                        <TextBlock x:Name="ZoomText" Classes="hint" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Grid ColumnDefinitions="Auto,*,Auto,*,Auto">
+                        <TextBlock Grid.Column="0" Text="Black" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Slider x:Name="BlackSlider" Grid.Column="1" Minimum="0" Maximum="5" Value="1" VerticalAlignment="Center"
+                                ToolTip.Tip="Black point: how far below each frame's sky level, in units of the sky noise. Measured per frame, so one setting looks the same on every frame."/>
+                        <TextBlock Grid.Column="2" Text="White" VerticalAlignment="Center" Margin="12,0,6,0"/>
+                        <Slider x:Name="WhiteSlider" Grid.Column="3" Minimum="2" Maximum="60" Value="8" VerticalAlignment="Center"
+                                ToolTip.Tip="White point: how far above each frame's sky level, in units of the sky noise. Measured per frame, so one setting looks the same on every frame."/>
+                        <Button x:Name="AutoStretchBtn" Grid.Column="4" Classes="toolbar" Content="Auto Stretch" Margin="12,0,0,0"/>
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button Classes="primary" Content="{Binding PlayButtonText}" Command="{Binding TogglePlayCommand}" MinWidth="80"
+                                ToolTip.Tip="Step through the frames automatically. Pause stops on the current frame."/>
+                        <TextBlock Text="Speed" VerticalAlignment="Center"/>
+                        <Slider Value="{Binding PlaySpeed}" Minimum="0.5" Maximum="5" Width="160" VerticalAlignment="Center"
+                                ToolTip.Tip="Frames per second. Large frames take time to load, so the real rate can be lower than set."/>
+                        <TextBlock Text="{Binding PlaySpeedText}" VerticalAlignment="Center" MinWidth="90"/>
+                        <CheckBox Content="Skip excluded frames" IsChecked="{Binding PlaySkipsExcluded}" VerticalAlignment="Center"/>
+                        <TextBlock Classes="hint" Text="{Binding FramePositionText}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock Classes="hint" TextWrapping="Wrap"
+                               Text="Scroll to zoom; hold the right mouse button and drag to pan (a left-button drag also pans). Yellow = target, green = comparison stars in use, orange = comps you excluded, gray = candidates rejected on the image check, dashed red = alternate comps (not used). Hover over any marker for details."/>
+                </StackPanel>
+
+                <StackPanel DockPanel.Dock="Bottom" Spacing="2" Margin="0,6,0,0">
+                    <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <Border BorderBrush="#4c566a" BorderThickness="1" Background="Black">
+                    <ScrollViewer x:Name="Scroller" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                        <Grid x:Name="ZoomHost" HorizontalAlignment="Left" VerticalAlignment="Top">
+                            <Image x:Name="FrameImage" Stretch="Fill" RenderOptions.BitmapInterpolationMode="None"/>
+                            <Canvas x:Name="Overlay" Background="Transparent"/>
+                        </Grid>
+                    </ScrollViewer>
+                </Border>
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>

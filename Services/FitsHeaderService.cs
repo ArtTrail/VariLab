@@ -107,6 +107,40 @@ public static class FitsHeaderService
         return files.ToArray();
     }
 
+    /// <summary>Issue #54 — the distinct FILTER values across every FITS file in a directory
+    /// (header-only reads via <see cref="Read"/>, so cheap even for hundreds of frames). Used to
+    /// warn when a folder mixes photometric bands, which the pipeline would otherwise silently
+    /// combine into one light curve. Values are trimmed; blank/unreadable headers are skipped;
+    /// de-duplication is case-insensitive but the first-seen spelling is preserved for display.</summary>
+    public static List<string> GetDistinctFilters(string directory)
+    {
+        var seen   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        foreach (var path in FindAllFits(directory))
+        {
+            string filter, imagetyp;
+            try
+            {
+                var h    = Read(path);
+                imagetyp = (h.Get("IMAGETYP") ?? "").Trim().ToUpperInvariant();
+                filter   = (h.Get("FILTER") ?? "").Trim();
+            }
+            catch { continue; }
+            // Skip calibration frames exactly the way the pipeline does (engine list_fits, issue
+            // #26 deny-list): a bias/dark/flat/zero frame's FILTER isn't a real observing band, so
+            // counting it would raise a spurious "mixed filter" warning on a folder whose LIGHT
+            // frames are all one band (confirmed: a folder of G-band lights plus a few "Dark"
+            // frames left in it otherwise reads as G + Dark).
+            if (imagetyp.Length > 0 &&
+                (imagetyp.Contains("BIAS") || imagetyp.Contains("DARK") ||
+                 imagetyp.Contains("FLAT") || imagetyp.Contains("ZERO")))
+                continue;
+            if (filter.Length == 0) continue;
+            if (seen.Add(filter)) result.Add(filter);
+        }
+        return result;
+    }
+
     [SupportedOSPlatform("windows")]
     private static List<string> FindFilesLegacyWin32(string directory, string pattern)
     {

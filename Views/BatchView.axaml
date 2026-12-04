@@ -1,86 +1,137 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:VariLab.ViewModels"
+             xmlns:dg="using:Avalonia.Controls"
              x:DataType="vm:BatchViewModel"
+        xmlns:ctrl="using:VariLab.Views.Controls"
              x:Class="VariLab.Views.BatchView">
 
-    <DockPanel Margin="16">
+    <!-- Rows: 0 = target list + options (fills / scrolls), 1 = action bar (always visible),
+         2-3 = Progress Log header + log. The frames folder, output folder, filter and observer
+         code all come from the Data tab, so this window has no folder fields. -->
+    <Grid Margin="16" RowDefinitions="*,Auto,Auto,Auto">
 
-        <!-- Issue #16 — scrollable, not fixed-height: when the window is dragged shorter than
-             this section's natural content height, it now scrolls instead of being squeezed by
-             the fixed-height Log panel below (which used to clip/overlap the Start/Cancel row). -->
-        <ScrollViewer DockPanel.Dock="Top" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
         <StackPanel Spacing="10">
-            <TextBlock Classes="h2" Text="Batch Process"/>
-            <TextBlock Classes="hint" TextWrapping="Wrap"
-                       Text="Runs Comp Stars, then Photometry (and its automatic Results export) for every target below, one at a time. Uses the exact same pipeline as the main tabs — nothing here changes how a single target is analyzed."/>
-
-            <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto" Margin="0,4,0,0">
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Input Directory:" VerticalAlignment="Center" Margin="0,0,10,4"/>
-                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding InputDirectory}" Margin="0,0,8,4"
-                         ToolTip.Tip="{Binding InputDirectory}"/>
-                <Button Grid.Row="0" Grid.Column="2" Classes="toolbar" Content="Browse…" Command="{Binding BrowseInputDirectoryCommand}" Margin="0,0,0,4"/>
-
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Results Directory:" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding ResultsDirectory}" Margin="0,0,8,0"
-                         ToolTip.Tip="{Binding ResultsDirectory}"/>
-                <Button Grid.Row="1" Grid.Column="2" Classes="toolbar" Content="Browse…" Command="{Binding BrowseResultsDirectoryCommand}"/>
-            </Grid>
-            <TextBlock Classes="hint" TextWrapping="Wrap"
-                       Text="Same folder of pre-calibrated, plate-solved FITS frames for every target in this batch. Each target gets its own subfolder here, created automatically — same idea as the Data tab's Output Directory."/>
-
-            <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto" Margin="0,4,0,0">
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Filter:" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                <ComboBox Grid.Row="0" Grid.Column="1" ItemsSource="{Binding FilterOptions}"
-                          SelectedItem="{Binding FilterCode}" HorizontalAlignment="Left" MinWidth="100" Margin="0,0,16,0"/>
-                <TextBlock Grid.Row="0" Grid.Column="2" Text="Max comp stars:" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                <NumericUpDown Grid.Row="0" Grid.Column="3" Value="{Binding MaxCompStars}" Minimum="1" Maximum="25" Width="110" HorizontalAlignment="Left"/>
-            </Grid>
-
-            <TextBox Text="{Binding AavsoObserverCode}" Watermark="AAVSO Observer Code (optional)" HorizontalAlignment="Left" MinWidth="220"/>
-
-            <StackPanel Orientation="Horizontal" Spacing="16" Margin="0,4,0,0">
-                <CheckBox Content="Aperture" IsChecked="{Binding RunAperture}"/>
-                <CheckBox Content="PSF Fit" IsChecked="{Binding RunPsfFit}"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Classes="h2" Text="Batch Process" VerticalAlignment="Center"/>
+                <ctrl:HelpButton HelpTitle="Batch Process" HelpText="The targets come from the Data tab (Batch Process switched on → Setup Batch). Every target uses the Data tab's Target Directory (frames), Output Directory (one results subfolder per target), Filter and AAVSO Observer Code.&#10;&#10;Mode, per target:&#10;• Auto — looked up, comps selected and measured automatically, with the Auto options below.&#10;• Manual — configured by hand: select it and click Configure Target. VariLab switches to the Comp Stars tab and selects comps (or restores the ones you saved). Edit them in the Field Viewer as usual, then Save Comps to Batch. On the Photometry tab choose Aperture / PSF Fit and the aperture (Aperture Preview, Aperture Sweep), then Save Photometry to Batch. The two ticks appear in the list.&#10;&#10;Start is enabled once every Manual target has both ticks. Unticking one clears that saved setup.&#10;&#10;Save Batch / Open Batch keep the whole setup (targets, modes, saved comps and settings) in a file, so it can run again on another night's frames: open it, point the Data tab at the new folder, Start."/>
             </StackPanel>
-            <TextBlock Classes="hint" Text="Runs whichever are checked, for every target in the list."/>
+            <TextBlock Classes="hint" TextWrapping="Wrap"
+                       Text="Runs every target below on the Data tab's frames, one at a time. Auto targets are selected and measured automatically; Manual targets use the comps and photometry settings you saved for them (Configure Target)."/>
 
-            <CheckBox Content="Pop up the results plot" IsChecked="{Binding PopUpResultsPlot}" Margin="0,4,0,0"/>
-            <TextBlock Classes="hint" Text="Opens a preview window for each result plot as it's produced. Windows stay open and cascade, rather than closing/replacing each other — off by default since a long batch can produce a lot of them."/>
-
-            <TextBlock Classes="h2" Text="Targets" Margin="0,8,0,0"/>
-            <TextBox Text="{Binding TargetsText}" AcceptsReturn="True" Height="110"
-                     Watermark="One target name per line, exactly as it would be typed into the Data tab's Target Name field (e.g. &quot;V1585 Cen&quot;)"/>
+            <dg:DataGrid ItemsSource="{Binding Targets}" SelectedItem="{Binding SelectedTarget}"
+                         AutoGenerateColumns="False" CanUserSortColumns="False" MinHeight="180" MaxHeight="360"
+                         HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                <dg:DataGrid.Columns>
+                    <dg:DataGridTemplateColumn Header="Include" Width="80">
+                        <dg:DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate x:DataType="vm:BatchTargetRow">
+                                <CheckBox IsChecked="{Binding Included}" HorizontalAlignment="Center"
+                                          ToolTip.Tip="Untick to leave this target out of the batch (Start skips it; it doesn't need setting up)."/>
+                            </DataTemplate>
+                        </dg:DataGridTemplateColumn.CellTemplate>
+                    </dg:DataGridTemplateColumn>
+                    <dg:DataGridTextColumn Header="Target" Binding="{Binding Name, Mode=OneWay}" Width="200" IsReadOnly="True"/>
+                    <dg:DataGridTemplateColumn Header="Mode" Width="120">
+                        <dg:DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate x:DataType="vm:BatchTargetRow">
+                                <ComboBox ItemsSource="{x:Static vm:BatchTargetRow.ModeOptions}" SelectedItem="{Binding Mode}"
+                                          HorizontalAlignment="Stretch" Margin="2"/>
+                            </DataTemplate>
+                        </dg:DataGridTemplateColumn.CellTemplate>
+                    </dg:DataGridTemplateColumn>
+                    <dg:DataGridTemplateColumn Header="Comps" Width="130">
+                        <dg:DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate x:DataType="vm:BatchTargetRow">
+                                <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsManual}" VerticalAlignment="Center">
+                                    <CheckBox IsChecked="{Binding CompsSaved}" IsEnabled="{Binding CompsSaved}"
+                                              ToolTip.Tip="Ticked when the comps are saved (Comp Stars tab → Save Comps to Batch). Untick to clear them."/>
+                                    <TextBlock Text="{Binding CompsDetail}" VerticalAlignment="Center" Classes="hint"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </dg:DataGridTemplateColumn.CellTemplate>
+                    </dg:DataGridTemplateColumn>
+                    <dg:DataGridTemplateColumn Header="Photometry" Width="110">
+                        <dg:DataGridTemplateColumn.CellTemplate>
+                            <DataTemplate x:DataType="vm:BatchTargetRow">
+                                <CheckBox IsChecked="{Binding PhotometrySaved}" IsEnabled="{Binding PhotometrySaved}" IsVisible="{Binding IsManual}"
+                                          ToolTip.Tip="{Binding PhotometryDetail}" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                            </DataTemplate>
+                        </dg:DataGridTemplateColumn.CellTemplate>
+                    </dg:DataGridTemplateColumn>
+                    <dg:DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="*" IsReadOnly="True"/>
+                    <dg:DataGridTextColumn Header="Run" Binding="{Binding RunStatus, Mode=OneWay}" Width="90" IsReadOnly="True"/>
+                </dg:DataGrid.Columns>
+            </dg:DataGrid>
 
             <StackPanel Orientation="Horizontal" Spacing="10">
-                <Button Classes="toolbar" Content="Import from file…" Command="{Binding ImportFromFileCommand}"/>
-                <ComboBox ItemsSource="{Binding ImportedColumns}" SelectedItem="{Binding SelectedImportColumn}"
-                          IsVisible="{Binding ImportedColumns.Count}" MinWidth="140"/>
-                <Button Classes="toolbar" Content="Use column" Command="{Binding UseImportedColumnCommand}"
-                        IsVisible="{Binding ImportedColumns.Count}"/>
+                <Button Classes="primary" Content="Configure Target" Command="{Binding ConfigureTargetCommand}" IsEnabled="{Binding CanConfigure}"
+                        ToolTip.Tip="For the selected Manual target: switches to the Comp Stars tab and selects its comps (or restores the ones you saved). Then Save Comps to Batch, and on the Photometry tab Save Photometry to Batch."/>
+                <Button Classes="toolbar" Content="Save Batch" Command="{Binding SaveBatchCommand}"
+                        ToolTip.Tip="Saves the targets, their modes and every saved comps / photometry setup to a file."/>
+                <Button Classes="toolbar" Content="Open Batch" Command="{Binding OpenBatchCommand}" IsEnabled="{Binding !IsRunning}"
+                        ToolTip.Tip="Opens a saved batch setup. It runs on the Data tab's current frames folder, so the same setup can be used on another night."/>
             </StackPanel>
-            <TextBlock Classes="hint" TextWrapping="Wrap"
-                       Text="Import a CSV or XLSX instead of typing the list by hand — pick the column that holds target names and it fills in the box above (which you can still edit before starting)."/>
 
-            <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,8,0,0">
-                <Button Classes="primary" Content="Start" Command="{Binding StartCommand}" IsEnabled="{Binding !IsRunning}"/>
-                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsEnabled="{Binding IsRunning}"/>
-                <TextBlock Classes="hint" Text="{Binding Status}" VerticalAlignment="Center"/>
-                <TextBlock Classes="hint" Text="{Binding ElapsedText, StringFormat='Elapsed: {0}'}" VerticalAlignment="Center"
-                           IsVisible="{Binding ElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
-            </StackPanel>
-            <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsRunning}" Height="4" Margin="0,2,0,4"/>
+            <Border BorderBrush="{StaticResource BrushSep}" BorderThickness="1" CornerRadius="4" Padding="10,6" IsVisible="{Binding HasAutoTargets}">
+                <StackPanel Spacing="6">
+                    <TextBlock Text="Auto targets" FontWeight="SemiBold"/>
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <CheckBox Content="Aperture" IsChecked="{Binding RunAperture}"/>
+                        <CheckBox Content="PSF Fit" IsChecked="{Binding RunPsfFit}"/>
+                        <TextBlock Text="Max comp stars:" VerticalAlignment="Center"/>
+                        <NumericUpDown Value="{Binding MaxCompStars}" Minimum="1" Maximum="25" Width="110"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock Text="Aperture:" VerticalAlignment="Center"/>
+                        <ComboBox ItemsSource="{x:Static vm:BatchViewModel.AutoApertureModes}" SelectedItem="{Binding AutoApertureMode}" MinWidth="190"/>
+                        <NumericUpDown Value="{Binding AutoMultiplier}" Minimum="0.5" Maximum="4" Increment="0.1" FormatString="0.0#" Width="120"
+                                       IsVisible="{Binding IsFixedAperture}" ToolTip.Tip="Aperture radius as a multiple of the reference FWHM."/>
+                        <TextBlock Text="× FWHM" VerticalAlignment="Center" IsVisible="{Binding IsFixedAperture}"/>
+                        <TextBox Text="{Binding SweepMultipliersText}" MinWidth="200" IsVisible="{Binding IsSweepAperture}"
+                                 ToolTip.Tip="Aperture sizes to try, as multiples of the reference FWHM (Auto 1.7 is always included)."/>
+                        <TextBlock Text="× FWHM" VerticalAlignment="Center" IsVisible="{Binding IsSweepAperture}"/>
+                    </StackPanel>
+                    <TextBlock Classes="hint" TextWrapping="Wrap" Text="Auto targets: Auto = 1.7 × FWHM. Fixed = your multiple of FWHM. Aperture Sweep = each size above is measured (plus Auto) and the one with the lowest point-to-point scatter in the target's light curve is used; the sweep table is saved as a CSV in the target's folder. The annulus never comes closer than 3–5 × FWHM. Manual targets use what you saved for each."/>
+                </StackPanel>
+            </Border>
+
+            <CheckBox Content="Pop up the results plot" IsChecked="{Binding PopUpResultsPlot}"/>
+            <TextBlock Classes="hint" TextWrapping="Wrap" Text="Opens a preview window for each result plot as it's produced (windows cascade and stay open)."/>
         </StackPanel>
         </ScrollViewer>
 
-        <Border DockPanel.Dock="Bottom" Height="180" BorderBrush="{StaticResource BrushSep}" BorderThickness="1" Margin="0,8,0,0">
+        <StackPanel Grid.Row="1" Spacing="2" Margin="0,8,0,0">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button Classes="primary" Content="Start" Command="{Binding StartCommand}" IsEnabled="{Binding CanStartBatch}"
+                        ToolTip.Tip="Enabled once every Manual target has its comps and photometry saved."/>
+                <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelCommand}" IsEnabled="{Binding IsRunning}"/>
+                <TextBlock Classes="hint" Text="{Binding Status}" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="640"/>
+                <TextBlock Classes="hint" Text="{Binding ElapsedText, StringFormat='Elapsed: {0}'}" VerticalAlignment="Center"
+                           IsVisible="{Binding ElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+            <TextBlock Classes="warn" Text="{Binding StartBlockedReason}" TextWrapping="Wrap"
+                       IsVisible="{Binding !CanStartBatch}"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" Margin="0,2,0,0"
+                        IsVisible="{Binding TargetProgressText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                <TextBlock Classes="hint" FontWeight="SemiBold" Text="{Binding TargetProgressText}" VerticalAlignment="Center"/>
+                <TextBlock Classes="hint" Text="{Binding CurrentTargetElapsedText, StringFormat='This target: {0}'}" VerticalAlignment="Center"
+                           IsVisible="{Binding CurrentTargetElapsedText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            </StackPanel>
+            <TextBlock Classes="hint" Text="{Binding EstimatedCompletionText}" Margin="0,2,0,0"
+                       IsVisible="{Binding EstimatedCompletionText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
+            <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsRunning}" Height="4" Margin="0,2,0,4"/>
+        </StackPanel>
+
+        <TextBlock Grid.Row="2" Classes="h2" Text="Progress Log" Margin="0,8,0,4"/>
+        <Border Grid.Row="3" Height="180" BorderBrush="{StaticResource BrushSep}" BorderThickness="1" Margin="0,8,0,0">
             <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                 <TextBox x:Name="LogTextBox" Text="{Binding Log}" IsReadOnly="True" AcceptsReturn="True"
                          FontFamily="Consolas,Courier New,monospace" FontSize="13"
                          BorderThickness="0" Background="Transparent"/>
             </ScrollViewer>
         </Border>
-        <TextBlock DockPanel.Dock="Bottom" Classes="h2" Text="Progress Log" Margin="0,8,0,4"/>
 
-    </DockPanel>
+    </Grid>
 </UserControl>
