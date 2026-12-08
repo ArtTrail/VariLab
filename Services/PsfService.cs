@@ -10,9 +10,8 @@ namespace VariLab.Services;
 /// Reads FITS pixel data and measures PSF quality (FWHM, SNR, saturation)
 /// using weighted 2nd-moment analysis — no external library required.
 ///
-/// Supported FITS formats: uncompressed, BITPIX 8 / 16 / 32 / -32 / -64.
-/// Rice/GZIP compressed images (.fz, ZTILE/ZCMPTYPE header keywords) return null
-/// from ReadFitsPixels — the caller should skip PSF validation gracefully.
+/// Supported FITS formats: uncompressed, BITPIX 8 / 16 / 32 / -32 / -64, and (issue #81)
+/// Rice/GZIP tile-compressed images (.fz), decoded by FitsCompressionService.
 /// </summary>
 public static class PsfService
 {
@@ -31,9 +30,10 @@ public static class PsfService
     // ── FITS pixel reader ─────────────────────────────────────────────────────
 
     /// <summary>
-    /// Read the primary image plane of an uncompressed FITS file.
+    /// Read the image plane of a FITS file: the primary HDU, or for a Rice/GZIP tile-compressed
+    /// (.fz) file the compressed-image extension (issue #81).
     /// Returns float[row, col] (NAXIS2 × NAXIS1), FITS origin (row 0 = bottom).
-    /// Returns null on failure or if the image is compressed.
+    /// Returns null on failure.
     /// </summary>
     public static float[,]? ReadFitsPixels(string path)
     {
@@ -87,7 +87,14 @@ public static class PsfService
                 if (compressed) break;
             }
 
-            if (compressed || naxis1 <= 0 || naxis2 <= 0 || bitpix == 0) return null;
+            // Issue #81: a tile-compressed (.fz) image is decoded by FitsCompressionService (ported
+            // from TransitLab) instead of being skipped. It returns the same float[row, col] layout.
+            if (compressed || (naxis1 <= 0 && FitsCompressionService.IsCompressed(path)))
+            {
+                fs.Dispose();
+                return FitsCompressionService.Decode(path);
+            }
+            if (naxis1 <= 0 || naxis2 <= 0 || bitpix == 0) return null;
             if (bscale == 0.0) bscale = 1.0;
 
             int    bpp        = Math.Abs(bitpix) / 8;

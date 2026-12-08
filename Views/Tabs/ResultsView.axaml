@@ -30,8 +30,14 @@
             <TextBlock Classes="hint" Text="{Binding Status}" TextWrapping="Wrap"/>
             <TextBlock Classes="hint" Text="{Binding Summary}" TextWrapping="Wrap" IsVisible="{Binding Summary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             <!-- Issue #38 -->
-            <CheckBox Content="Apply color transformation (TRANS=YES)" IsChecked="{Binding ApplyTransform}"
-                      ToolTip.Tip="Uses the calibration for this filter from the Transforms tab library: adds T × (target BP−RP − mean comp BP−RP) to the exported magnitudes and marks the AAVSO records TRANS=YES, with the details in NOTES."/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <CheckBox Content="Apply color transformation (TRANS=YES)" IsChecked="{Binding ApplyTransform}" VerticalAlignment="Center"
+                          ToolTip.Tip="Uses the Transforms tab library calibration for this filter AND the chosen Setup, valid on the observation date: adds T × (target BP−RP − mean comp BP−RP) to the exported magnitudes and marks the AAVSO records TRANS=YES, with the details in NOTES. If no calibration matches, nothing is applied and the reason is shown."/>
+                <TextBlock Text="Setup:" VerticalAlignment="Center" IsEnabled="{Binding ApplyTransform}"/>
+                <ComboBox x:Name="TransformSetupBox" ItemsSource="{Binding TransformSetups}" SelectedItem="{Binding TransformSetup}"
+                          MinWidth="200" IsEnabled="{Binding ApplyTransform}" PlaceholderText="choose a setup"
+                          ToolTip.Tip="The telescope + camera these frames were taken with — the Setup ID given to its calibration on the Transforms tab. Only a calibration with this Setup ID is used."/>
+            </StackPanel>
             <TextBlock Classes="hint" Text="{Binding TransformStatus}" TextWrapping="Wrap"
                        IsVisible="{Binding TransformStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
             <TextBlock Text="{Binding CrowdingFlagsSummary}" TextWrapping="Wrap" FontWeight="Bold" Foreground="#c98a00"

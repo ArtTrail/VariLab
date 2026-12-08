@@ -34,10 +34,53 @@ public static class FitsHeaderService
             => int.TryParse(Get(keyword), out var i) ? i : null;
     }
 
-    /// <summary>Read the primary header from a FITS file. Throws on I/O or format error.</summary>
+    /// <summary>
+    /// Read the effective image header from a FITS file. Throws on I/O or format error.
+    /// Issue #81: for a Rice/GZIP tile-compressed image (.fz — the primary HDU is an empty shell
+    /// and the image lives in a BINTABLE extension, per the FITS Tile Compression convention) this
+    /// reads the extension's header instead and maps ZBITPIX/ZNAXIS/ZNAXISn back to
+    /// BITPIX/NAXIS/NAXISn, so callers see the logical image header (WCS, DATE-OBS, FILTER, …) the
+    /// same way astropy/CFITSIO present it. Same approach as TransitLab's FitsHeaderService.
+    /// </summary>
     public static FitsHeader Read(string path)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var kv = ReadHeaderBlock(fs);
+
+        if (kv.TryGetValue("NAXIS", out var naxisStr) && naxisStr == "0" &&
+            kv.TryGetValue("EXTEND", out var extendStr) && extendStr == "T")
+        {
+            var extKv = ReadHeaderBlock(fs);
+            if (extKv.TryGetValue("XTENSION", out var xt) && xt == "BINTABLE" &&
+                extKv.TryGetValue("ZIMAGE", out var zimg) && zimg == "T")
+            {
+                if (extKv.TryGetValue("ZBITPIX", out var zbp)) extKv["BITPIX"] = zbp;
+                if (extKv.TryGetValue("ZNAXIS",  out var znx)) extKv["NAXIS"]  = znx;
+                for (int n = 1; extKv.TryGetValue($"ZNAXIS{n}", out var znxn); n++)
+                    extKv[$"NAXIS{n}"] = znxn;
+                // keep any keyword written only to the (otherwise empty) primary HDU
+                foreach (var (k, v) in kv)
+                    if (k is not ("SIMPLE" or "EXTEND" or "BITPIX" or "NAXIS") && !extKv.ContainsKey(k))
+                        extKv[k] = v;
+                return new FitsHeader(extKv);
+            }
+        }
+        return new FitsHeader(kv);
+    }
+
+    /// <summary>True for a tile-compressed (.fz-style) FITS image — see <see cref="FitsCompressionService"/>.</summary>
+    public static bool IsCompressed(string path)
+    {
+        try { return FitsCompressionService.IsCompressed(path); }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Read one HDU's header (2880-byte blocks of 80-byte cards) starting at the stream's current
+    /// position. Leaves the stream at the start of that HDU's data (the 2880-byte boundary after END).
+    /// </summary>
+    public static Dictionary<string, string> ReadHeaderBlock(FileStream fs)
+    {
         var kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         var block = new byte[2880];
@@ -70,7 +113,7 @@ public static class FitsHeaderService
             }
             if (end) break;
         }
-        return new FitsHeader(kv);
+        return kv;
     }
 
     /// <summary>Find the first FITS file in a directory (alphabetically, case-insensitive).</summary>
@@ -80,12 +123,16 @@ public static class FitsHeaderService
         return all.Length > 0 ? all[0] : null;
     }
 
+    /// <summary>File patterns VariLab treats as frames. Issue #81 added tile-compressed "*.fz"
+    /// (fpack output, usually named "x.fits.fz"; plain "x.fz" too).</summary>
+    public static readonly string[] FrameFilePatterns = ["*.fits", "*.fit", "*.fts", "*.fz"];
+
     /// <summary>Find all FITS files in a directory, sorted alphabetically (case-insensitive).</summary>
     public static string[] FindAllFits(string directory)
     {
         if (!Directory.Exists(directory)) return [];
         var files = new List<string>();
-        foreach (var ext in new[] { "*.fits", "*.fit", "*.fts" })
+        foreach (var ext in FrameFilePatterns)
         {
             try
             {

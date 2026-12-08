@@ -275,6 +275,24 @@ def find_target_neighbors(target_ra, target_dec, radius_arcsec, max_delta_mag=2.
     return box["result"]
 
 
+def image_hdu(hdul):
+    """Issue #81 — the HDU that holds the image: the primary HDU for a plain FITS file, or the
+    compressed-image extension (CompImageHDU, decompressed by astropy on access) for a Rice/GZIP
+    tile-compressed .fz file, whose primary HDU is an empty shell. Its .header is the logical image
+    header (WCS, DATE-OBS, FILTER, ...) either way."""
+    for h in hdul:
+        if getattr(h, "is_image", False) and int(h.header.get("NAXIS", 0) or 0) >= 2:
+            return h
+    return hdul[0]
+
+
+def read_frame(path):
+    """(header, float image) for one frame — plain FITS or .fz (issue #81)."""
+    with fits.open(path) as hdul:
+        h = image_hdu(hdul)
+        return h.header, h.data.astype(float)
+
+
 def list_fits(input_dir, exclude=None):
     """Only real science frames — confirmed on real data that a calibration directory can
     have master bias/dark/flat frames sitting right next to the light frames (same folder,
@@ -284,7 +302,7 @@ def list_fits(input_dir, exclude=None):
     them apart — checking it here means a bias/dark/flat frame is silently excluded before
     it can ever reach the photometry loop and be measured as if it were a real observation
     of the target."""
-    exts = (".fits", ".fit", ".fts")
+    exts = (".fits", ".fit", ".fts", ".fz")   # .fz = tile-compressed (issue #81)
     candidates = sorted(p for p in Path(input_dir).iterdir() if p.suffix.lower() in exts)
     # Issue #64 — frames the user excluded in VariLab's Field Viewer (names, case-insensitive).
     excluded = {str(n).lower() for n in (exclude or [])}
@@ -296,7 +314,8 @@ def list_fits(input_dir, exclude=None):
     files = []
     for p in candidates:
         try:
-            imagetyp = str(fits.getheader(p).get("IMAGETYP", "")).strip().upper()
+            with fits.open(p) as hdul:
+                imagetyp = str(image_hdu(hdul).header.get("IMAGETYP", "")).strip().upper()
         except Exception:
             imagetyp = ""
         # Skip only frames whose IMAGETYP clearly marks them as calibration
@@ -479,9 +498,7 @@ def frame_anchor_and_fwhm(path, job, fallback_fwhm=None):
     a 'truer' wide-box or Gaussian FWHM, tried on M15 data, roughly doubled the value, starved
     the ePSF of isolated stars and made results noisier). The median over ~11 stars is what
     removes the single-star sensitivity. Returns (xy, fwhm, n_stars)."""
-    with fits.open(path) as hdul:
-        header = hdul[0].header
-        data = hdul[0].data.astype(float)
+    header, data = read_frame(path)
     wcs = WCS(header)
     target_xy = sky_to_pixel(wcs, job["target"]["ra"], job["target"]["dec"])
     positions = [target_xy] + [sky_to_pixel(wcs, c["ra"], c["dec"]) for c in job["comps"]]
@@ -537,8 +554,7 @@ def build_shared_epsf(reference_path, anchor_xy_full, fwhm_guess_px, build_radiu
     from a small (~400-500px) local crop — too few calibration stars, too noisy a sample —
     was a real source of flux instability; a single ePSF built from a larger, cleaner
     sample (~40 stars from an 800px-radius region) fixed it."""
-    with fits.open(reference_path) as hdul:
-        data = hdul[0].data.astype(float)
+    _, data = read_frame(reference_path)
 
     # A sparse/faint field (fewer isolated, unsaturated calibration stars than the dense
     # fields this radius was tuned on) can leave build_epsf() with too few stars to build a
@@ -792,9 +808,7 @@ def _run_frame_worker(path, block_idx=0):
 
 
 def run_frame(path, job, epsf, fwhm_guess_px, target_neighbors_radec=()):
-    with fits.open(path) as hdul:
-        header = hdul[0].header
-        full_data = hdul[0].data.astype(float)
+    header, full_data = read_frame(path)
 
     wcs = WCS(header)
     target_xy_full = sky_to_pixel(wcs, job["target"]["ra"], job["target"]["dec"])
@@ -1101,12 +1115,24 @@ def write_corrected_csv(raw_path, out_path, labels, fieldnames):
         vals = [num(r.get(f"{label}_apcorr")) for r in rows]
         vals = [v for v in vals if v is not None]
         factors[label] = float(np.median(vals)) if len(vals) >= 3 else None
-    known = [v for v in factors.values() if v is not None]
-    fallback = float(np.median(known)) if known else 1.0
-    for label in labels:
+    # The TARGET always gets the comps' median factor, never its own. Its own ratio is unreliable:
+    # the 1.7xFWHM aperture around a target in a crowded field takes in unfit faint stars and a
+    # crowded local sky, and on NGC 5139 2024-07-02 the target's own factor read +0.43 mag (V1606)
+    # and +0.25 mag (V1691) too faint, and -0.09 mag on uncrowded V1546. With the comps' median the
+    # target levels matched the 1.5.5 engine (same frames and comps: 15.041 vs 15.036, 14.459 vs
+    # 14.462, 14.982 vs 14.870). The comps (isolated by selection) keep their own factors.
+    target_label, comp_labels = labels[0], labels[1:]
+    target_own = factors[target_label]
+    known = [factors[lab] for lab in comp_labels if factors[lab] is not None]
+    fallback = float(np.median(known)) if known else (target_own if target_own is not None else 1.0)
+    for label in comp_labels:
         if factors[label] is None:
             factors[label] = fallback
-            log(f"Aperture correction: {label} not measurable - using the ensemble median factor")
+            log(f"Aperture correction: {label} not measurable - using the comps' median factor")
+    factors[target_label] = fallback
+    if target_own is not None:
+        log(f"Aperture correction: the target uses the comps' median factor (its own would have been "
+            f"{-2.5 * np.log10(target_own / fallback):+.3f} mag)")
     ref = float(np.median(list(factors.values())))
     log("Aperture correction (#76), relative to the ensemble median: " +
         ", ".join(f"{lab} {-2.5 * np.log10(factors[lab] / ref):+.3f} mag" for lab in labels))

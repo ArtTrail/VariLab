@@ -144,7 +144,7 @@ public static class VariableClassifierService
             if (rrabShape && P >= 0.35 && A >= 0.3 * aScale && A <= 1.8 * aScale)
             {
                 reasons.Add("Fast rise, slow decline, strong harmonics (R21 ≥ 0.3): fundamental-mode RR Lyrae.");
-                analyzes.Add("Run the Blazhko check: about half of RRab stars are Blazhko-modulated.");
+                analyzes.Add("Check the Blazhko result (it runs automatically for RR Lyrae): about half of RRab stars are Blazhko-modulated.");
                 if (P > 1.0) reasons.Add("P > 1.0 d overlaps the short-period Type II Cepheids (BL Her); long-period RRab exist but are rare.");
                 return Make("RR Lyrae, fundamental mode (RRab)", P >= 0.4 && P <= 0.9 ? "HIGH" : "MED", PresetRR, TypePulsator);
             }
@@ -154,7 +154,7 @@ public static class VariableClassifierService
             if (P >= 0.43 && rise <= 0.42 && r.R21 >= 0.2 && A >= 0.15 * aScale && A <= 1.8 * aScale)
             {
                 reasons.Add("Asymmetric light curve above 0.43 d with moderate harmonics: fundamental-mode RR Lyrae (rounder than typical, as for long-period RRab or a blended/diluted amplitude).");
-                analyzes.Add("Run the Blazhko check: about half of RRab stars are Blazhko-modulated.");
+                analyzes.Add("Check the Blazhko result (it runs automatically for RR Lyrae): about half of RRab stars are Blazhko-modulated.");
                 if (P > 1.0) reasons.Add("P > 1.0 d overlaps the short-period Type II Cepheids (BL Her).");
                 return Make("RR Lyrae, fundamental mode (RRab)", "MED", PresetRR, TypePulsator);
             }
@@ -167,7 +167,7 @@ public static class VariableClassifierService
                     return Make("RR Lyrae, first overtone (RRc) — or contact binary (EW)", "LOW", PresetRR, TypePulsator);
                 }
                 reasons.Add("Near-sinusoidal, slightly asymmetric, 0.2–0.5 d: first-overtone RR Lyrae.");
-                analyzes.Add("Run the Blazhko check.");
+                analyzes.Add("Check the Blazhko result (it runs automatically for RR Lyrae).");
                 return Make("RR Lyrae, first overtone (RRc)", "MED", PresetRR, TypePulsator);
             }
             if (rise >= 0.45)

@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -35,6 +36,7 @@ public partial class ResultsViewModel : ViewModelBase
         _compStars  = compStars;
         _photometry = photometry;
         _applyTransform = ConfigService.Current.ApplyTransforms;
+        RefreshTransformSetups();
     }
 
     // ── Issue #38: apply the color-term calibration on export ─────────────────────────
@@ -44,7 +46,32 @@ public partial class ResultsViewModel : ViewModelBase
     {
         ConfigService.Current.ApplyTransforms = value;
         ConfigService.Save();
+        if (value) RefreshTransformSetups();
         TransformStatus = value ? "Will apply on the next export (Re-run Period Search to re-export this run)." : "";
+    }
+
+    /// <summary>Setup IDs in the Transforms library; the run uses the calibration of the chosen one.</summary>
+    public ObservableCollection<string> TransformSetups { get; } = [];
+    [ObservableProperty] private string? _transformSetup;
+    partial void OnTransformSetupChanged(string? value)
+    {
+        if (value is null) return;   // list being rebuilt
+        ConfigService.Current.TransformSetupId = value;
+        ConfigService.Save();
+    }
+
+    /// <summary>Reloads the Setup ID list from the library (it can change on the Transforms tab) and
+    /// keeps the saved choice; with exactly one setup in the library, that one is selected.</summary>
+    public void RefreshTransformSetups()
+    {
+        var ids = TransformService.SetupIds(TransformService.LoadLibrary());
+        string saved = ConfigService.Current.TransformSetupId ?? "";
+        TransformSetups.Clear();
+        foreach (var s in ids) TransformSetups.Add(s);
+        var pick = ids.FirstOrDefault(s => string.Equals(s, saved, StringComparison.OrdinalIgnoreCase))
+                   ?? (ids.Count == 1 ? ids[0] : null);
+        TransformSetup = null;             // (ignored by OnTransformSetupChanged) so the ComboBox re-selects
+        TransformSetup = pick;
     }
 
     /// <summary>The color-term correction for this run, if requested and possible.</summary>
@@ -52,11 +79,17 @@ public partial class ResultsViewModel : ViewModelBase
     {
         if (!ApplyTransform) return (0, false, "");
         var lib = TransformService.LoadLibrary();
+        string setup = string.IsNullOrWhiteSpace(TransformSetup) ? ConfigService.Current.TransformSetupId ?? "" : TransformSetup!;
+        if (string.IsNullOrWhiteSpace(setup))
+        {
+            TransformStatus = "⚠ Not applied: choose the Setup (telescope + camera) these frames were taken with, next to Apply color transformation.";
+            return (0, false, "");
+        }
         DateTime? obs = _jd.Length > 0 ? DateTime.FromOADate(_jd[0] - 2415018.5) : null;
-        var cal = TransformService.FindForFilter(lib, _data.FilterCode, obs);
+        var cal = TransformService.FindForRun(lib, _data.FilterCode, setup, obs, out var why);
         if (cal is null)
         {
-            TransformStatus = $"⚠ Not applied: no calibration for filter {_data.FilterCode} in the library (Transforms tab).";
+            TransformStatus = "⚠ Not applied: " + why;
             return (0, false, "");
         }
         var included = _compStars.Rows.Where(r => r.Selected && r.IsIncluded && r.Source is not null).Select(r => r.Source!.BpRp);

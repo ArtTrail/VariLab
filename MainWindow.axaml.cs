@@ -356,7 +356,11 @@ public partial class MainWindow : Window
     {
         var cfg = ConfigService.Current;
         var current = AppVersion.Version;
-        bool show = !string.IsNullOrEmpty(cfg.LastWhatsNewVersion) && cfg.LastWhatsNewVersion != current;
+        // An empty LastWhatsNewVersion with an existing config.json = an upgrade from a version
+        // that predates this popup (1.5.5 and earlier never wrote it), so show it then too; a
+        // brand-new install (no config.json yet) still gets no popup.
+        bool show = cfg.LastWhatsNewVersion != current &&
+                    (!string.IsNullOrEmpty(cfg.LastWhatsNewVersion) || ConfigService.ExistedAtStartup);
 
         if (cfg.LastWhatsNewVersion != current)
         {

@@ -694,8 +694,8 @@ public static class GaiaCompService
             }
 
             // Collect the neighbor set to seed into the PSF fit, using the SAME criteria as
-            // psf_engine.py's find_target_neighbors (radius 15", keep sources no more than 3.5 mag
-            // fainter than the target, exclude the target's own match at <1.5"), sorted closest-first
+            // psf_engine.py's find_target_neighbors (radius 15", keep sources no more than 2.0 mag
+            // fainter than the target — see #78 below, exclude the target's own match at <1.5"), sorted closest-first
             // — so the engine gets an identical list to what it would have queried itself, minus the
             // slow round-trip to ESA. Empty (not null) when the target's own Gaia magnitude couldn't
             // be pinned down, matching find_target_neighbors' "keep none to be safe" behavior.

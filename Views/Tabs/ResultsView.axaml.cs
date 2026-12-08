@@ -17,6 +17,8 @@ public partial class ResultsView : UserControl
     public ResultsView()
     {
         InitializeComponent();
+        // The library can change on the Transforms tab: re-read the Setup IDs whenever the list opens.
+        TransformSetupBox.DropDownOpened += (_, _) => (DataContext as ResultsViewModel)?.RefreshTransformSetups();
         DataContextChanged += (_, _) =>
         {
             if (DataContext is ResultsViewModel vm)

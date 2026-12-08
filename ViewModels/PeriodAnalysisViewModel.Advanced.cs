@@ -34,7 +34,9 @@ public partial class PeriodAnalysisViewModel
     public ObservableCollection<string> BandOptions { get; } = new();
     [ObservableProperty] private string? _selectedBand;
     [ObservableProperty] private bool _hasMultipleBands;
-    [ObservableProperty] private bool _alignZeroPoints;
+    // #87: on by default; multi-night data nearly always carry small night-to-night zero-point
+    // differences, whose 1-day aliases would otherwise sit beside the real peak.
+    [ObservableProperty] private bool _alignZeroPoints = true;
     [ObservableProperty] private string _alignmentText = "";
     [ObservableProperty] private string _aliasText = "";
     [ObservableProperty] private bool _hasAliasWarning;
@@ -99,11 +101,30 @@ public partial class PeriodAnalysisViewModel
     [ObservableProperty] private bool _hasEvents;
     private AperiodicAnalysisService.Result? _aperiodic;
 
-    public bool CanRunExtras => HasLoaded && !IsRunning && !IsMultiRunning && !IsBlazhkoRunning;
-    partial void OnHasLoadedChanged(bool value) => OnPropertyChanged(nameof(CanRunExtras));
-    partial void OnIsRunningChanged(bool value) => OnPropertyChanged(nameof(CanRunExtras));
-    partial void OnIsMultiRunningChanged(bool value) => OnPropertyChanged(nameof(CanRunExtras));
-    partial void OnIsBlazhkoRunningChanged(bool value) => OnPropertyChanged(nameof(CanRunExtras));
+    public bool CanRunExtras => HasLoaded && !IsBusy;
+
+    /// <summary>Any analysis running: Analyze Period, Find Frequencies, Check for Blazhko, or a batch (#89).</summary>
+    public bool IsBusy => IsRunning || IsMultiRunning || IsBlazhkoRunning || IsBatchRunning;
+    /// <summary>#90 — Save Results only when there is a result and nothing is running.</summary>
+    public bool CanSaveResults => HasResult && !IsBusy;
+    public bool CanRemoveSelected => SelectedLoadedFile is not null && !IsBusy;
+    public bool CanClearLoaded => HasLoaded && !IsBusy;
+
+    private void NotifyBusy()
+    {
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(CanRunExtras));
+        OnPropertyChanged(nameof(CanSaveResults));
+        OnPropertyChanged(nameof(CanRemoveSelected));
+        OnPropertyChanged(nameof(CanClearLoaded));
+    }
+    partial void OnHasLoadedChanged(bool value) => NotifyBusy();
+    partial void OnHasResultChanged(bool value) => NotifyBusy();
+    partial void OnSelectedLoadedFileChanged(LoadedFileItem? value) => NotifyBusy();
+    partial void OnIsRunningChanged(bool value) => NotifyBusy();
+    partial void OnIsMultiRunningChanged(bool value) => NotifyBusy();
+    partial void OnIsBlazhkoRunningChanged(bool value) => NotifyBusy();
+    partial void OnIsBatchRunningChanged(bool value) => NotifyBusy();
 
     private bool IsAperiodicTargetType => SelectedTargetType?.Aperiodic == true;
 

@@ -105,20 +105,40 @@ public static class TransformService
         File.WriteAllText(LibraryPath, JsonSerializer.Serialize(lib, JsonOpts));
     }
 
-    /// <summary>The library calibration to use for a filter: the most recent one whose valid-from date
-    /// is on or before the observation date (falls back to the newest for that filter).</summary>
-    public static Calibration? FindForFilter(IEnumerable<Calibration> lib, string filter, DateTime? obsDate = null)
+    /// <summary>Shown in place of an empty Setup ID.</summary>
+    public const string NoSetupLabel = "(no setup ID)";
+
+    /// <summary>The distinct Setup IDs in the library (an empty one as <see cref="NoSetupLabel"/>).</summary>
+    public static List<string> SetupIds(IEnumerable<Calibration> lib) =>
+        lib.Select(c => string.IsNullOrWhiteSpace(c.SetupId) ? NoSetupLabel : c.SetupId.Trim())
+           .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>The library calibration to use for a run: same filter AND same Setup ID, the most
+    /// recent one whose valid-from date is on or before the observation date. No fallback to another
+    /// setup or to a calibration made after the observation — a color term belongs to one telescope +
+    /// camera + filter, so the wrong one would silently mis-correct. Null with the reason in
+    /// <paramref name="why"/> when none qualifies.</summary>
+    public static Calibration? FindForRun(IEnumerable<Calibration> lib, string filter, string setupId,
+                                          DateTime? obsDate, out string why)
     {
-        var f = lib.Where(c => string.Equals(c.Filter, filter, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (f.Count == 0) return null;
+        string sid = setupId == NoSetupLabel ? "" : (setupId ?? "").Trim();
+        string shown = sid.Length == 0 ? NoSetupLabel : sid;
+        var f = lib.Where(c => string.Equals(c.Filter, filter, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals((c.SetupId ?? "").Trim(), sid, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (f.Count == 0)
+        {
+            why = $"no calibration for setup {shown} and filter {filter} in the library (Transforms tab).";
+            return null;
+        }
         DateTime Parse(Calibration c) => DateTime.TryParse(c.ValidFrom.Length > 0 ? c.ValidFrom : c.ObservationDate, CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d) ? d : DateTime.MinValue;
-        if (obsDate is { } od)
-        {
-            var valid = f.Where(c => Parse(c) <= od).OrderByDescending(Parse).FirstOrDefault();
-            if (valid is not null) return valid;
-        }
-        return f.OrderByDescending(Parse).First();
+        why = "";
+        if (obsDate is not { } od) return f.OrderByDescending(Parse).First();
+        var valid = f.Where(c => Parse(c) <= od).OrderByDescending(Parse).FirstOrDefault();
+        if (valid is null)
+            why = $"setup {shown}, filter {filter} has no calibration valid on {od:yyyy-MM-dd} " +
+                  $"(the earliest is valid from {f.Min(Parse):yyyy-MM-dd}).";
+        return valid;
     }
 
     // ── Apply ───────────────────────────────────────────────────────────────────────

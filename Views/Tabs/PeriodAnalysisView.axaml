@@ -16,7 +16,7 @@
             <StackPanel Orientation="Horizontal" Spacing="8">
                 <TextBlock Classes="h2" Text="Period Analysis  (Experimental)" VerticalAlignment="Center"/>
                 <ctrl:HelpButton HelpTitle="Period Analysis — how to use this tab"
-                                 HelpText="Finds a variable star's period from light-curve files you load here. It is separate from the other tabs: the Results tab already runs a quick period search on the current photometry run.&#10;&#10;Typical workflow:&#10;1. Load Files or Load Folder: one AAVSO .txt (or Report .xlsx) export per night. RR Lyrae and most pulsators need several nights.&#10;2. Pick a Preset for the kind of star (it sets a sensible period range) and a Target type.&#10;3. Click Analyze Period.&#10;4. Read the result box: is the signal significant, what period was adopted, and how confident is it (HIGH / MED / LOW)?&#10;5. Check the comparison with the published (VSX) values, the phase-folded light curve and the 2× alias fold.&#10;6. Optional: Apply Suggestion (re-runs with the suggested settings), Check for Blazhko (RR Lyrae), Find Frequencies (multiperiodic stars).&#10;7. Save Results writes a text summary and the plots. Every result is also written to the session log (Tools → Diagnostics).&#10;&#10;Hover over any control or result line for a short explanation; each section has its own [?]."/>
+                                 HelpText="Finds a variable star's period from light-curve files you load here. It is separate from the other tabs: the Results tab already runs a quick period search on the current photometry run.&#10;&#10;Typical workflow:&#10;1. Load Files or Load Folder: one AAVSO .txt (or Report .xlsx) export per night. RR Lyrae and most pulsators need several nights. Add AAVSO Data adds other observers' photometry of the star from the AAVSO database for a much longer time span.&#10;2. Pick a Preset for the kind of star (it sets a sensible period range) and a Target type.&#10;3. Click Analyze Period.&#10;4. Read the result box: is the signal significant, what period was adopted, and how confident is it (HIGH / MED / LOW)?&#10;5. Check the comparison with the published (VSX) values, the phase-folded light curve and the 2× alias fold.&#10;6. Optional: Apply Suggestion (re-runs with the suggested settings), Check for Blazhko (RR Lyrae), Find Frequencies (multiperiodic stars).&#10;7. Save Results writes a text summary and the plots. Batch Mode analyzes and saves many targets in one go (one subfolder per target). Every result is also written to the session log (Tools → Diagnostics).&#10;&#10;Hover over any control or result line for a short explanation; each section has its own [?]."/>
             </StackPanel>
             <TextBlock Classes="hint" TextWrapping="Wrap"
                        Text="Determines the period by three independent methods (AoV, PDM and multi-term Lomb-Scargle), adopts one by consensus, fits a Fourier light-curve model, and compares the result with the published values in VSX. Further tools below the result: a type suggestion, a Blazhko check for RR Lyrae, multi-frequency analysis for multiperiodic stars, and an irregular / aperiodic analysis for stars with no period."/>
@@ -50,7 +50,7 @@
                        ToolTip.Tip="What the last analysis suggests for Preset and Target type, and its confidence. A starting point: check the type suggestion's reasons under the result."/>
 
             <CheckBox Content="Align night-to-night zero points" IsChecked="{Binding AlignZeroPoints}"
-                      ToolTip.Tip="Fits the light-curve model together with one constant offset per night/file (the largest one is the reference) and removes the offsets before the final period search. Helps when nights were calibrated slightly differently (different comps, Aperture vs PSF). It also removes any REAL night-to-night change in mean brightness, so leave it off to analyze the data exactly as loaded. Check Blazhko always runs both with and without alignment, whichever you choose here."/>
+                      ToolTip.Tip="Fits the light-curve model together with one constant offset per night/file (the largest one is the reference) and removes the offsets before the final period search. Helps when nights were calibrated slightly differently (different comps, Aperture vs PSF). It also removes any REAL night-to-night change in mean brightness, so uncheck it to analyze the data exactly as loaded. On by default. Check Blazhko always runs both with and without alignment, whichever you choose here."/>
 
             <StackPanel Orientation="Horizontal" Spacing="16">
                 <StackPanel Orientation="Horizontal" Spacing="6">
@@ -64,7 +64,7 @@
                                    ToolTip.Tip="Longest period searched, in days. It is capped at the time span of the loaded data, since a longer period can't be measured from it."/>
                 </StackPanel>
                 <Button Classes="primary" Content="Analyze Period" Command="{Binding AnalyzeCommand}"
-                        IsEnabled="{Binding !IsRunning}"
+                        IsEnabled="{Binding !IsBusy}"
                         ToolTip.Tip="Runs the three period searches on the loaded data, adopts a period, fits the light-curve model and compares it with VSX."/>
                 <Button Classes="toolbar" Content="Cancel" Command="{Binding CancelAnalyzeCommand}"
                         IsVisible="{Binding IsRunning}"
@@ -73,26 +73,67 @@
                            IsVisible="{Binding IsRunning}"
                            ToolTip.Tip="Time elapsed in this period analysis."/>
                 <Button Classes="toolbar" Content="Save Results" Command="{Binding SaveResultsCommand}"
-                        IsEnabled="{Binding HasResult}"
-                        ToolTip.Tip="Saves the text summary (including Blazhko, multi-frequency and VSX comparison results run so far) plus the periodogram and folded-curve plots into a new subfolder (target_PeriodAnalysis_date_time) of the folder you choose."/>
+                        IsEnabled="{Binding CanSaveResults}"
+                        ToolTip.Tip="Saves the text summary (including Blazhko, multi-frequency and VSX comparison results run so far) plus the periodogram and folded-curve plots into a new subfolder (target_PeriodAnalysis_date_time) of the folder you choose. Not available while an analysis is running."/>
             </StackPanel>
 
             <!-- Data source -->
             <StackPanel Orientation="Horizontal" Spacing="10">
                 <TextBlock Text="Data source:" VerticalAlignment="Center"/>
                 <ctrl:HelpButton HelpTitle="Loading light-curve data"
-                                 HelpText="Load Files: pick one or more AAVSO Extended Format .txt files or VariLab Report .xlsx files (one per night is typical).&#10;&#10;Load Folder: gathers every per-night AAVSO export found under a folder.&#10;&#10;Loads add up: press Load Files again to add more nights. Select a file in the list and Remove Selected to drop just that one; Clear Loaded starts over.&#10;&#10;The target name and filter are read from the files. The name is what VariLab looks up in VSX for the published comparison, so use the VSX spelling (e.g. V1508 Cen).&#10;&#10;Band: if the files contain more than one filter, analyze one band at a time; amplitudes and mean magnitudes differ between bands.&#10;&#10;Align night-to-night zero points: fits one constant offset per night together with the light-curve model and removes it before the final search. Use it when nights were calibrated slightly differently (different comps, Aperture vs PSF). Leave it off to analyze the data exactly as loaded."/>
-                <Button Classes="toolbar" Content="Load Files" Command="{Binding LoadFilesCommand}"
+                                 HelpText="Load Files: pick one or more AAVSO Extended Format .txt files or VariLab Report .xlsx files (one per night is typical).&#10;&#10;Load Folder: gathers every per-night AAVSO export found under a folder.&#10;&#10;Loads add up: press Load Files again to add more nights. Select a file in the list and Remove Selected to drop just that one; Clear Loaded starts over.&#10;&#10;Batch Mode: analyzes many targets in one go. Pick a parent folder, then the folder to save the results into. Each subfolder is one target: all the AAVSO exports anywhere beneath it are analyzed together. AAVSO exports lying directly in the parent folder are grouped by target name. A data set is analyzed only if every file names the same target (the NAME column); one with more than one target is skipped and listed. Each data set starts from an empty list (exactly as Clear Loaded), is analyzed with the current settings (Preset, Target type, Min/Max period, Align night-to-night zero points; the band with the most points) and saved as Save Results would, in its own subfolder. Cancel Batch stops it; finished data sets stay saved. At the end a short popup gives the counts and offers Open Summary; the summary of every data set is saved in the output folder as PeriodAnalysis_Batch_date_time.txt. Batch Mode does NOT add AAVSO data: it analyzes only the files in the folders. To include other observers' AAVSO data, analyze that target manually (Load Files / Load Folder, then Add AAVSO Data).&#10;&#10;Use folders with one result per night: Aperture and PSF results of the same night in one target folder are analyzed together.&#10;&#10;The target name and filter are read from the files. The name is what VariLab looks up in VSX for the published comparison, so use the VSX spelling (e.g. V1508 Cen).&#10;&#10;Band: if the files contain more than one filter, analyze one band at a time; amplitudes and mean magnitudes differ between bands.&#10;&#10;Align night-to-night zero points: fits one constant offset per night together with the light-curve model and removes it before the final search. Use it when nights were calibrated slightly differently (different comps, Aperture vs PSF). It is on by default; uncheck it to analyze the data exactly as loaded.&#10;&#10;Loading, removing or clearing files clears all results on the tab, since they no longer match the data."/>
+                <Button Classes="toolbar" Content="Load Files" Command="{Binding LoadFilesCommand}" IsEnabled="{Binding !IsBusy}"
                         ToolTip.Tip="Add AAVSO .txt or VariLab Report .xlsx files (multi-select). Adds to what is already loaded."/>
-                <Button Classes="toolbar" Content="Load Folder" Command="{Binding LoadFolderCommand}"
+                <Button Classes="toolbar" Content="Load Folder" Command="{Binding LoadFolderCommand}" IsEnabled="{Binding !IsBusy}"
                         ToolTip.Tip="Add every per-night AAVSO export found under a folder."/>
+                <Button Classes="toolbar" Content="Batch Mode" Command="{Binding BatchAnalyzeCommand}"
+                        IsVisible="{Binding !IsBatchRunning}" IsEnabled="{Binding !IsBusy}"
+                        ToolTip.Tip="Analyzes many targets in one go. Pick a parent folder, then the folder to save into. Each subfolder (with all the AAVSO exports beneath it) is one target; AAVSO exports lying directly in the parent folder are grouped by target name. A data set is analyzed only if all its files are for the same target. Each one starts from an empty list, is analyzed with the settings above and saved like Save Results. At the end a popup gives the counts, with Open Summary for the full summary. It does not add AAVSO data; do that manually with Add AAVSO Data."/>
+                <Button Classes="toolbar" Content="Cancel Batch" Command="{Binding BatchAnalyzeCommand}"
+                        IsVisible="{Binding IsBatchRunning}"
+                        ToolTip.Tip="Stops the batch. Targets already finished stay saved; the summary lists the rest as not run."/>
                 <Button Classes="toolbar" Content="Remove Selected" Command="{Binding RemoveSelectedFileCommand}"
-                        IsEnabled="{Binding SelectedLoadedFile, Converter={x:Static ObjectConverters.IsNotNull}}"
-                        ToolTip.Tip="Drop the file selected in the list below."/>
+                        IsEnabled="{Binding CanRemoveSelected}"
+                        ToolTip.Tip="Drop the file selected in the list below. The file itself stays on disk."/>
+                <Button Classes="toolbar" Content="Delete AAVSO" Command="{Binding DeleteAavsoFilesCommand}"
+                        IsEnabled="{Binding HasAavsoDownloads}"
+                        ToolTip.Tip="Deletes ALL files downloaded with Add AAVSO Data: takes them out of the list and deletes them from %AppData%\VariLab\AAVSO Data, including downloads from earlier sessions. They can be downloaded again at any time. Your own photometry files are never deleted and stay in the list."/>
                 <Button Classes="toolbar" Content="Clear Loaded" Command="{Binding ClearLoadedCommand}"
-                        IsEnabled="{Binding HasLoaded}"
+                        IsEnabled="{Binding CanClearLoaded}"
                         ToolTip.Tip="Remove all loaded files and results."/>
             </StackPanel>
+            <TextBlock Text="{Binding BatchStatus}" Foreground="#ebcb8b" Margin="0,-8,0,0"
+                       IsVisible="{Binding IsBatchRunning}"/>
+
+            <!-- Other observers' data from the AAVSO International Database -->
+            <WrapPanel Orientation="Horizontal">
+                <TextBlock Text="AAVSO data:" VerticalAlignment="Center" Margin="0,0,10,4"/>
+                <ctrl:HelpButton Margin="0,0,10,4" HelpTitle="Adding AAVSO observations"
+                                 HelpText="Downloads other observers' photometry of the star from the AAVSO International Database and adds it to the loaded files, so the period is found over a much longer time span than your own nights.&#10;&#10;Star: the VSX name (filled in from your loaded files). You can also type a name with nothing loaded to analyze AAVSO data alone.&#10;Band: only this band is downloaded (filled in from your files, usually V). Mixing bands changes amplitudes and mean brightness.&#10;Years: how far back to go. Many years sharpen the period, but very long spans can blur stars whose period or Blazhko cycle changes.&#10;Skip my observations: leaves out data under your AAVSO observer code (Data tab), so nights you already loaded from your own files aren't counted twice.&#10;&#10;Only CCD, DSLR and photoelectric data are used (no visual estimates). 'Fainter than' limits and observations AAVSO flags as discrepant are left out. Observers with fewer than 10 points are skipped.&#10;&#10;Each observer becomes one file in the list, so you can drop one whose data look wrong. Align night-to-night zero points is turned on, because each observer's calibration differs by a few hundredths of a magnitude or more.&#10;&#10;The files are saved under %AppData%\VariLab\AAVSO Data. Delete AAVSO deletes all of them, including earlier downloads (your own files are never deleted)."/>
+                <TextBlock Text="Star" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                <TextBox Text="{Binding AavsoStar}" Width="170" Margin="0,0,12,4" Watermark="e.g. RR Lyr"
+                         IsEnabled="{Binding !IsDownloadingAavso}"
+                         ToolTip.Tip="The star's VSX name. Filled in from your loaded files."/>
+                <TextBlock Text="Band" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                <TextBox Text="{Binding AavsoBand}" Width="60" Margin="0,0,12,4"
+                         IsEnabled="{Binding !IsDownloadingAavso}"
+                         ToolTip.Tip="AAVSO band code to download, e.g. V, B, R, I, CV. Filled in from your loaded files."/>
+                <TextBlock Text="Years back" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                <NumericUpDown Value="{Binding AavsoYears}" Minimum="0.5" Maximum="100" Increment="1" FormatString="0.#" Width="110" Margin="0,0,12,4"
+                               IsEnabled="{Binding !IsDownloadingAavso}"
+                               ToolTip.Tip="How many years of AAVSO data to download, counting back from today."/>
+                <CheckBox Content="Skip my observations" IsChecked="{Binding AavsoSkipOwn}" Margin="0,0,12,4"
+                          IsEnabled="{Binding !IsDownloadingAavso}"
+                          ToolTip.Tip="Leave out observations under your AAVSO observer code (Data tab), so your own nights aren't loaded twice."/>
+                <Button Classes="toolbar" Content="Add AAVSO Data" Command="{Binding AddAavsoDataCommand}" Margin="0,0,0,4"
+                        IsVisible="{Binding !IsDownloadingAavso}" IsEnabled="{Binding !IsBusy}"
+                        ToolTip.Tip="Download this star's observations in this band from the AAVSO International Database and add them to the loaded files (one file per observer)."/>
+                <Button Classes="toolbar" Content="Cancel Download" Command="{Binding AddAavsoDataCommand}" Margin="0,0,0,4"
+                        IsVisible="{Binding IsDownloadingAavso}"
+                        ToolTip.Tip="Stop the AAVSO download."/>
+            </WrapPanel>
+            <TextBlock Classes="hint" Text="{Binding AavsoStatus}" TextWrapping="Wrap" Margin="0,-10,0,0"
+                       IsVisible="{Binding AavsoStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
 
             <ListBox ItemsSource="{Binding LoadedFiles}" SelectedItem="{Binding SelectedLoadedFile}"
                      MaxHeight="130" IsVisible="{Binding HasLoaded}" FontFamily="Consolas">
@@ -246,17 +287,19 @@
             <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0" IsVisible="{Binding HasResult}">
                 <TextBlock Classes="h2" Text="Phase-folded light curve" VerticalAlignment="Center"/>
                 <ctrl:HelpButton HelpTitle="Phase-folded light curve"
-                                 HelpText="Left: every point plotted against its phase in the adopted period (0 to 1, repeating), with the fitted Fourier model in red. A real period gives one clean, thin curve; a wrong one gives a scattered band.&#10;&#10;Right (alias check): the same data folded at TWICE the period. For a pulsator the two halves should look identical; if they differ (e.g. unequal minima), the true period is the longer one, as for most eclipsing binaries.&#10;&#10;Clumps of points that sit off the curve usually come from one night (clouds, a poor fit, a calibration offset). Hover over a point to see its value; consider removing or re-reducing that night."/>
+                                 HelpText="Left: every point plotted against its phase in the adopted period (0 to 1, repeating), with the fitted Fourier model in red. A real period gives one clean, thin curve; a wrong one gives a scattered band.&#10;&#10;Right (alias check): the same data folded at TWICE the period. For a pulsator the two halves should look identical; if they differ (e.g. unequal minima), the true period is the longer one, as for most eclipsing binaries.&#10;&#10;Clumps of points that sit off the curve usually come from one night (clouds, a poor fit, a calibration offset). Hover over a point to see its value, date and source (the AAVSO observer code for downloaded data, otherwise the file name); then remove that file from the list, or re-reduce that night."/>
             </StackPanel>
             <Grid ColumnDefinitions="*,*" ColumnSpacing="12" IsVisible="{Binding HasResult}">
                 <ctrl:ScatterPlotControl Grid.Column="0" Height="260"
                                          Points="{Binding FoldedPoints}" PointErrors="{Binding FoldedErrors}"
+                                         PointLabels="{Binding FoldedLabels}"
                                          OverlayPoints="{Binding ModelOverlay}"
                                          Title="{Binding FoldedTitle}"
                                          XLabel="Phase" YLabel="Mag" InvertY="True"
                                          ToolTip.Tip="The data folded at the adopted period; red = fitted Fourier model."/>
                 <ctrl:ScatterPlotControl Grid.Column="1" Height="260"
                                          Points="{Binding AliasFoldedPoints}"
+                                         PointLabels="{Binding FoldedLabels}"
                                          Title="{Binding AliasTitle}"
                                          XLabel="Phase" YLabel="Mag" InvertY="True"
                                          ToolTip.Tip="Folded at twice the period: both halves should match for a pulsator; unequal halves mean the longer period is the true one."/>

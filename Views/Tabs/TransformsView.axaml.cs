@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Platform.Storage;
 using System.Threading.Tasks;
+using VariLab.Services;
 using VariLab.ViewModels;
 
 namespace VariLab.Views.Tabs;
@@ -55,7 +56,7 @@ public partial class TransformsView : UserControl
             SuggestedStartLocation = await StartAsync(top, cfg.LastTransformsLoadFilesDirectory),
             FileTypeFilter =
             [
-                new FilePickerFileType("FITS frames") { Patterns = ["*.fits", "*.fit", "*.fts"] },
+                new FilePickerFileType("FITS frames") { Patterns = FitsHeaderService.FrameFilePatterns },
                 new FilePickerFileType("All files") { Patterns = ["*"] },
             ],
         });

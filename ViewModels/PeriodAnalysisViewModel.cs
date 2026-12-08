@@ -36,6 +36,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     {
         SelectedPreset     = Presets[0];      // RR Lyrae (sets Min/Max 0.2–1.2)
         SelectedTargetType = TargetTypes[0];  // Pulsator (Fundamental doubling)
+        LoadedFiles.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasAavsoDownloads));
     }
 
     // ── Search presets + target type (Phase 1: multi-type period analysis) ────────────
@@ -128,6 +129,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     [ObservableProperty] private IReadOnlyList<double>? _foldedErrors;
     [ObservableProperty] private IReadOnlyList<PlotPoint>? _modelOverlay;
     [ObservableProperty] private IReadOnlyList<PlotPoint>? _aliasFoldedPoints;
+    [ObservableProperty] private IReadOnlyList<string>? _foldedLabels;
     [ObservableProperty] private string _foldedTitle = "Phase-folded light curve";
     [ObservableProperty] private string _aliasTitle = "2× period (alias check)";
 
@@ -136,22 +138,15 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     /// <summary>Clear everything (new dataset / target). Mirrors the other tabs' Clear().</summary>
     public void Clear()
     {
-        _result = null;
-        HasResult = false;
+        ClearResults();
         Status = "Load light-curve files (Load Files / Load Folder) to analyze a period.";
-        AdoptedPeriodText = Confidence = ConsensusNote = MethodsText = ShapeText = Summary = "";
-        SignificanceText = "";
-        IsSignificant = true;
-        AovPeriodogram = PdmPeriodogram = LsPeriodogram = null;
-        FoldedPoints = AliasFoldedPoints = ModelOverlay = null;
-        FoldedErrors = null;
-        AovMarker = PdmMarker = LsMarker = null;
         LoadedFiles.Clear();
         SelectedLoadedFile = null;
         _loadedJd = _loadedMag = _loadedErr = null;
         _loadedTargetName = _loadedFilter = null;
         HasLoaded = false;
         LoadedSummary = "";
+        ResetAavsoPrefill();
         ClearAdvanced();
     }
 
@@ -159,6 +154,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     [RelayCommand]
     private async Task LoadFiles()
     {
+        if (IsBusy) return;
         if (PickLightCurveFilesFunc is null) return;
         var files = await PickLightCurveFilesFunc();
         if (files is null || files.Count == 0) return;
@@ -169,6 +165,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     [RelayCommand]
     private async Task LoadFolder()
     {
+        if (IsBusy) return;
         if (PickLightCurveFolderFunc is null) return;
         var folder = await PickLightCurveFolderFunc();
         if (string.IsNullOrWhiteSpace(folder)) return;
@@ -236,17 +233,44 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     private void ReloadFromFiles() =>
         ApplyLoaded(LightCurveFileLoader.Load(LoadedFiles.Select(x => x.FullPath).ToList(), targetFilter: null));
 
+    /// <summary>#88 — removes every analysis result from the tab (headline, plots, VSX comparison,
+    /// alignment / alias read-outs, type suggestion, multi-frequency, Blazhko, aperiodic). Called
+    /// whenever the loaded data change, so nothing from an earlier data set is shown with new data.</summary>
+    private void ClearResults()
+    {
+        _result = null;
+        HasResult = false;
+        AdoptedPeriodText = Confidence = ConsensusNote = MethodsText = ShapeText = Summary = "";
+        SignificanceText = "";
+        IsSignificant = true;
+        AovPeriodogram = PdmPeriodogram = LsPeriodogram = null;
+        FoldedPoints = AliasFoldedPoints = ModelOverlay = null;
+        FoldedErrors = null;
+        FoldedLabels = null;
+        AovMarker = PdmMarker = LsMarker = null;
+        FoldedTitle = "Phase-folded light curve";
+        AliasTitle = "2× period (alias check)";
+        _lastAlignment = null;
+        _usedJd = _usedMag = _usedErr = null;
+        AlignmentText = AliasText = "";
+        HasAliasWarning = false;
+        ClearDerived();
+    }
+
     private void ResetLoadedState()
     {
+        ClearResults();
         _loadedJd = _loadedMag = _loadedErr = null;
         _loadedTargetName = _loadedFilter = null;
         HasLoaded = false;
         LoadedSummary = "";
+        ResetAavsoPrefill();
         ClearAdvanced();
     }
 
     private void ApplyLoaded(LightCurveFileLoader.Loaded l)
     {
+        ClearResults();   // #88: the data changed, so earlier results no longer apply
         if (l.Jd.Length == 0)
         {
             _loadedJd = _loadedMag = _loadedErr = null;
@@ -263,6 +287,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
         // Target name + filter taken from the files themselves (single value, or null if ambiguous).
         _loadedTargetName = l.TargetNames.Count == 1 ? l.TargetNames[0] : null;
         _loadedFilter     = l.Filters.Count     == 1 ? l.Filters[0]     : null;
+        PrefillAavso(_loadedTargetName, _loadedFilter);
 
         double baseline = l.Jd[^1] - l.Jd[0];
         string tgt = l.TargetNames.Count switch { 0 => "—", 1 => l.TargetNames[0], _ => string.Join(" / ", l.TargetNames) };
@@ -371,7 +396,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
             HasResult = true;
             AfterPeriodic(r, jd, magUsed, err);   // #70 aliases/alignment, #68 fallback, #69 suggestion
             periodDone = true;
-            _ = ComparePublishedAsync(r);
+            _publishedTask = ComparePublishedAsync(r);   // batch mode waits for it before saving
             LogResult($"Period analysis ({source}, {MinPeriodDays:0.##}–{effMax:0.##} d, {sw.Elapsed.TotalSeconds:0} s)",
                 Summary + "\n" + AdvancedSummary() +
                 (_loaded?.SourceFiles is { Count: > 0 } sf ? "\nFiles: " + string.Join(", ", sf.Select(Path.GetFileName)) : ""));
@@ -423,6 +448,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     [RelayCommand]
     private void CancelAnalyze()
     {
+        if (IsBatchRunning) _batchCanceled = true;   // #89: Cancel during a batch stops the whole batch
         if (!IsRunning || _analyzeCts is null) return;
         _analyzeCts.Cancel();
         Status = "Canceling…";
@@ -480,10 +506,41 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
         FoldedPoints = BuildFold(r.Jd, r.Mag, jd0, p0);
         FoldedErrors = r.Err;    // index-parallel to FoldedPoints (same order as r.Jd/r.Mag); tooltip only
         AliasFoldedPoints = BuildFold(r.Jd, r.Mag, jd0, 2.0 * p0);
+        FoldedLabels = BuildPointLabels(r.Jd);   // index-parallel to both folds: date + source (observer / file)
         ModelOverlay = BuildModelOverlay(r.Model, jd0, p0);
 
         FoldedTitle = $"Phase-folded at P = {p0:F6} d  (amp {r.Amplitude:F2} mag, N={r.NPoints}; red = Fourier model)";
         AliasTitle = $"Folded at 2×P = {2.0 * p0:F6} d  (alias check)";
+    }
+
+    /// <summary>Hover text for each folded point: its date/time (UTC) and where it came from: the
+    /// AAVSO observer code for an Add AAVSO Data file, otherwise the file name. Points are matched
+    /// to the loaded data by JD (the analysis keeps the loaded JDs unchanged).</summary>
+    private List<string>? BuildPointLabels(double[] jd)
+    {
+        if (_loaded is not { } l || l.Jd.Length == 0) return null;
+        var byJd = new Dictionary<long, int>();
+        for (int k = 0; k < l.Jd.Length; k++) byJd.TryAdd((long)Math.Round(l.Jd[k] * 1e6), k);
+        var labels = new List<string>(jd.Length);
+        foreach (var t in jd)
+        {
+            string when = DateTime.FromOADate(t - 2415018.5).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " UTC";
+            string src = "";
+            if (byJd.TryGetValue((long)Math.Round(t * 1e6), out int k) && k < l.SourceIndex.Length
+                && l.SourceIndex[k] is int si && si >= 0 && si < l.SourceFiles.Count)
+                src = SourceLabel(l.SourceFiles[si]);
+            labels.Add(src.Length > 0 ? $"{when}\n{src}" : when);
+        }
+        return labels;
+    }
+
+    /// <summary>"AAVSO observer SAH" for a downloaded file (…_AID_{code}_{dates}_aavso.txt or the
+    /// older …_AID_{code}_aavso.txt), otherwise the file name.</summary>
+    private static string SourceLabel(string fileName)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(fileName, @"_AID_(.+?)(?:_\d{4}-\d{2}-\d{2}.*)?_aavso\.txt$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return m.Success ? $"AAVSO observer {m.Groups[1].Value}" : $"File: {fileName}";
     }
 
     private static List<PlotPoint> BuildFold(double[] jd, double[] mag, double jd0, double period)
@@ -527,6 +584,7 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
     [RelayCommand]
     private async Task SaveResults()
     {
+        if (IsBusy) { Status = "An analysis is running — save once it has finished."; return; }   // #90
         if ((_result is null || FoldedPoints is null) && _aperiodic is null) { Status = "Nothing to save — run the analysis first."; return; }
         if (PickSaveFolderFunc is null) { Status = "Save isn't available (no folder picker wired)."; return; }
 
@@ -535,47 +593,57 @@ public partial class PeriodAnalysisViewModel : ViewModelBase
 
         try
         {
-            string name = string.IsNullOrWhiteSpace(_loadedTargetName) ? "target" : _loadedTargetName;
-            string safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
-            string ts   = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            // Each save gets its own subfolder, so result sets from different runs don't mix.
-            string baseDir = Path.Combine(pickedDir, $"{safe}_PeriodAnalysis_{ts}");
-            Directory.CreateDirectory(baseDir);
-            string yLabel = string.IsNullOrWhiteSpace(_loadedFilter) ? "Mag" : $"{_loadedFilter}mag";
-            string txtPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_{ts}.txt");
-            File.WriteAllText(txtPath, Summary + "\n" + AdvancedSummary(), System.Text.Encoding.UTF8);
-            if (_multi is { Frequencies.Count: > 0 })
-                SaveFrequencyCsv(Path.Combine(baseDir, $"{safe}_PeriodAnalysis_frequencies_{ts}.csv"));
-
-            if (_result is null || FoldedPoints is null)
-            {
-                Status = $"✓  Saved summary → {baseDir}";
-                LogAction($"Save Results: {Directory.GetFiles(baseDir).Length} file(s) written to {baseDir}");
-                return;
-            }
-            double p = _result.AdoptedPeriodD;
-
-            string pgPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_periodogram_{ts}.png");
-            PlotExportService.ExportPeriodogramPng(
-                pgPath,
-                AovPeriodogram ?? [], AovMarker,
-                PdmPeriodogram ?? [], PdmMarker,
-                LsPeriodogram ?? [], LsMarker,
-                $"{name} — period search  (adopted P = {p:F6} d, {Confidence})");
-
-            string foldPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_folded_{ts}.png");
-            PlotExportService.ExportFoldedPng(
-                foldPath, FoldedPoints, ModelOverlay, AliasFoldedPoints ?? [], p, yLabel,
-                $"{name} — folded at P = {p:F6} d");
-
-            var extras = SaveAdvancedFiles(baseDir, safe, ts, name, yLabel);
-            LogAction($"Save Results: {Directory.GetFiles(baseDir).Length} file(s) written to {baseDir}");
-            Status = $"✓  Saved summary + periodogram + folded-curve plots{(extras > 0 ? $" + {extras} Blazhko / multi-frequency / maxima file(s)" : "")} → {baseDir}";
+            var (baseDir, what) = SaveResultsTo(pickedDir);
+            Status = $"✓  Saved {what} → {baseDir}";
         }
         catch (Exception ex)
         {
             Status = $"Couldn't save results: {ex.Message}";
             LogAction($"Save Results failed: {ex.Message}");
         }
+    }
+
+    /// <summary>Writes the current results into a new subfolder (target_PeriodAnalysis_date_time) of
+    /// <paramref name="pickedDir"/>. Used by Save Results and by batch mode (#89). Throws on I/O errors.
+    /// Returns the subfolder and a short description of what was written.</summary>
+    private (string BaseDir, string What) SaveResultsTo(string pickedDir)
+    {
+        string name = string.IsNullOrWhiteSpace(_loadedTargetName) ? "target" : _loadedTargetName;
+        string safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+        string ts   = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        // Each save gets its own subfolder, so result sets from different runs don't mix.
+        string baseDir = Path.Combine(pickedDir, $"{safe}_PeriodAnalysis_{ts}");
+        for (int k = 2; Directory.Exists(baseDir); k++)   // two saves of one target in the same second (batch)
+            baseDir = Path.Combine(pickedDir, $"{safe}_PeriodAnalysis_{ts}_{k}");
+        Directory.CreateDirectory(baseDir);
+        string yLabel = string.IsNullOrWhiteSpace(_loadedFilter) ? "Mag" : $"{_loadedFilter}mag";
+        string txtPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_{ts}.txt");
+        File.WriteAllText(txtPath, Summary + "\n" + AdvancedSummary(), System.Text.Encoding.UTF8);
+        if (_multi is { Frequencies.Count: > 0 })
+            SaveFrequencyCsv(Path.Combine(baseDir, $"{safe}_PeriodAnalysis_frequencies_{ts}.csv"));
+
+        if (_result is null || FoldedPoints is null)
+        {
+            LogAction($"Save Results: {Directory.GetFiles(baseDir).Length} file(s) written to {baseDir}");
+            return (baseDir, "summary");
+        }
+        double p = _result.AdoptedPeriodD;
+
+        string pgPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_periodogram_{ts}.png");
+        PlotExportService.ExportPeriodogramPng(
+            pgPath,
+            AovPeriodogram ?? [], AovMarker,
+            PdmPeriodogram ?? [], PdmMarker,
+            LsPeriodogram ?? [], LsMarker,
+            $"{name} — period search  (adopted P = {p:F6} d, {Confidence})");
+
+        string foldPath = Path.Combine(baseDir, $"{safe}_PeriodAnalysis_folded_{ts}.png");
+        PlotExportService.ExportFoldedPng(
+            foldPath, FoldedPoints, ModelOverlay, AliasFoldedPoints ?? [], p, yLabel,
+            $"{name} — folded at P = {p:F6} d");
+
+        var extras = SaveAdvancedFiles(baseDir, safe, ts, name, yLabel);
+        LogAction($"Save Results: {Directory.GetFiles(baseDir).Length} file(s) written to {baseDir}");
+        return (baseDir, $"summary + periodogram + folded-curve plots{(extras > 0 ? $" + {extras} Blazhko / multi-frequency / maxima file(s)" : "")}");
     }
 }

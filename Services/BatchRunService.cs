@@ -231,7 +231,8 @@ public static class BatchRunService
                 if (!data.TargetResolved)
                 {
                     Milestone($"  lookup failed: {data.Status}");
-                    FailureReportService.Write(targetDir, targetName, "N/A", inputDirectory, "Data", data.Status);
+                    // "Lookup", not "N/A": the mode tag goes into the folder name, and "/" split it into two folders.
+                    FailureReportService.Write(targetDir, targetName, "Lookup", inputDirectory, "Data", data.Status);
                     continue;
                 }
                 Milestone($"  Auto: {data.Status}");

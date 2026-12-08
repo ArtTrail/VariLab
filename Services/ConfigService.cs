@@ -32,6 +32,10 @@ public static class ConfigService
     /// this (not a private per-view-model copy) — see the class remarks on issue #42.</summary>
     public static AppConfig Current => _current ??= Load();
 
+    /// <summary>True when config.json was already on disk when it was first loaded this run, i.e.
+    /// VariLab has been run on this machine before (an upgrade, not a brand-new install).</summary>
+    public static bool ExistedAtStartup { get; private set; }
+
     /// <summary>Loads config.json fresh from disk. Prefer <see cref="Current"/> for normal
     /// read/write use; this is for the rare case of deliberately re-reading the file (there is
     /// currently no such case in the app, since <see cref="Current"/> is the single source of
@@ -42,6 +46,7 @@ public static class ConfigService
         {
             if (File.Exists(ConfigPath))
             {
+                ExistedAtStartup = true;
                 var json = File.ReadAllText(ConfigPath);
                 return JsonSerializer.Deserialize<AppConfig>(json) ?? new AppConfig();
             }
@@ -153,6 +158,9 @@ public class AppConfig
     // Issue #38 — apply the library color-term calibration for the run's filter on export
     // (TRANS=YES). Off by default: untransformed output is unchanged unless the user opts in.
     public bool   ApplyTransforms        { get; set; } = false;
+    // The telescope + camera Setup ID whose calibration the transformation uses (must match the
+    // library calibration's Setup ID; empty = not chosen yet).
+    public string TransformSetupId       { get; set; } = "";
 
     // Issue #38 (campaign work) — optional AAVSO GROUP value (e.g. a campaign/slot ID) written into
     // every exported AAVSO record. Blank = "na".

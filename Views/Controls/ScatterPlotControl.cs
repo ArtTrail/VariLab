@@ -342,7 +342,7 @@ public class ScatterPlotControl : Control, ICustomHitTest
                 : $"{(string.IsNullOrEmpty(YLabel) ? "Mag" : YLabel)}: {p.Y:F4}",
         };
         if (lbls is not null && i < lbls.Count && !string.IsNullOrEmpty(lbls[i]))
-            lines.Add(lbls[i]);
+            lines.AddRange(lbls[i].Split('\n'));   // a label may hold several lines
 
         var texts = lines.Select(t => MakeText(t, 11, _tipTextBrush)).ToList();
         double boxW = texts.Max(t => t.Width) + 16;

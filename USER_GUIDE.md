@@ -47,6 +47,7 @@ platform.
 - [Appendix C: From Python to C# — How VariLab Was Built](#appendix-c-from-python-to-c--how-varilab-was-built)
 - [Appendix D: How VariLab Measures a Star's Brightness (Aperture, PSF Fit, and ePSF)](#appendix-d-how-varilab-measures-a-stars-brightness-aperture-psf-fit-and-epsf)
 - [Appendix E: Why an Aperture curve can look cleaner than PSF Fit in a crowded field](#appendix-e-why-an-aperture-curve-can-look-cleaner-than-psf-fit-in-a-crowded-field)
+- [Appendix F: Scatter, noise and amplitude — reading a light curve's quality](#appendix-f-scatter-noise-and-amplitude--reading-a-light-curves-quality)
 - [References](#references)
 
 ---
@@ -67,7 +68,8 @@ The first four tabs are used in order for each night's data; the last two are se
    frequencies
 6. **Transforms** — measure your setup's color term, used by the Results tab
 
-The **Tools** menu holds Batch Process (many targets in one run), Settings and Diagnostics
+**Batch Process** (many targets in one run) is a switch on the Data tab. The **Tools** menu
+holds the Automator (unattended processing of a night's frames), Settings and Diagnostics
 (the session log). Every section of the app has a **[?]** button with a short explanation,
 and most controls have a tooltip. **Help → User Guide** shows this guide inside VariLab, and
 **Help → Save User Guide as PDF** saves a PDF copy to print or share.
@@ -78,8 +80,9 @@ and most controls have a tooltip. **Help → User Guide** shows this guide insid
 
 | Field | Purpose |
 |---|---|
-| Target Directory | Folder of FITS frames — must be pre-calibrated and pre-plate-solved (valid WCS in each file). All frames should be the **same filter** — VariLab does not separate frames by filter, so a folder with mixed bands would produce a meaningless mixed-band light curve; a warning banner appears when the frames' FILTER headers differ. As soon as a valid folder is set, VariLab reads the first FITS file's header for `OBJECT` and `FILTER` and auto-fills Target Name and Filter below (see next row) — then automatically runs the RA/Dec lookup. **Pointing this at a new folder clears the Comp Stars, Photometry, and Results tabs** — selected comps, the light curve, and period-search output from whatever dataset was open before are reset, so they can't be mistaken for results from the new one. Remembers its own last-used folder across sessions, independently of every other directory field in the app (Output Directory, and the Batch window's own Input/Results Directories each remember their own separately). |
+| Target Directory | Folder of FITS frames — must be pre-calibrated and pre-plate-solved (valid WCS in each file). Frames can be plain FITS (`.fits`, `.fit`, `.fts`) or tile-compressed FITS (`.fz`, e.g. `frame.fits.fz` from fpack or an observatory archive) — VariLab reads `.fz` directly, with no need to decompress first (RICE_1 and GZIP_1 compression; HCOMPRESS_1 and PLIO_1 are not supported). All frames should be the **same filter** — VariLab does not separate frames by filter, so a folder with mixed bands would produce a meaningless mixed-band light curve; a warning banner appears when the frames' FILTER headers differ. As soon as a valid folder is set, VariLab reads the first FITS file's header for `OBJECT` and `FILTER` and auto-fills Target Name and Filter below (see next row) — then automatically runs the RA/Dec lookup. **Pointing this at a new folder clears the Comp Stars, Photometry, and Results tabs** — selected comps, the light curve, and period-search output from whatever dataset was open before are reset, so they can't be mistaken for results from the new one. Remembers its own last-used folder across sessions, independently of every other directory field in the app (Output Directory, and the Batch window's own Input/Results Directories each remember their own separately). |
 | Output Directory | Where the `VariLab_Results_…` export folders (AAVSO `.txt`, plots, Excel report) are saved — see [Exports](#exports-automatic). Defaults to the folder **above** the Target Directory each time the Target Directory changes, so results sit next to the frames rather than mixed in with them. Browse to another folder to save elsewhere for the rest of the session; once you do, changing the Target Directory no longer moves it. The next session starts from the default again. |
+| Batch Process | A switch above the Target section. On, Target Name/RA/Dec are replaced by a list of targets to process one after another on the same frames — see [Batch Process](#8-batch-process). |
 | Target Name | The star's designation (e.g. `V0338 Cen`, `KELT-8`). Used for the AAVSO export's `#NAME` field and as the title on exported plots. Auto-filled from the FITS header's `OBJECT` keyword when a Target Directory is set — a trailing lowercase exoplanet-letter suffix is stripped (e.g. `KELT-8 b` → `KELT-8`, `TOI-4463 A b` → `TOI-4463 A`, keeping the uppercase host-star component letter). Edit it manually any time. **Trust this over the FITS header if they disagree** — see the Comp Stars tab's "Target not in frame" check below for a real case where a stale `OBJECT` header pointed VariLab at the wrong star entirely. |
 | Target RA / Target Dec | The target's sky position. Accepts **decimal degrees** (`213.9153`) or **sexagesimal** (`14:15:39.7` for RA, `-47:28:46` for Dec); a decimal comma (`213,9153`) is also accepted. Auto-filled by Look Up RA/Dec. Typed coordinates are treated as a catalog position (epoch 2000). A note under the coordinates says what date the position is for. |
 | **Look Up RA/Dec** button | Enter a Target Name and click this to auto-fill RA/Dec. It queries, in order: **AAVSO VSX** (variable star index) [25] → **NASA Exoplanet Archive** (host star or planet name) [6] → **SIMBAD** (general object database [7], resolves almost any common designation). The first catalog that recognizes the name wins; the status line reports which one matched and under what name. This same lookup runs automatically right after Target Name is auto-filled from a FITS header. Two extras: if VSX knows the star under the **same name spelled differently** (`V 0921 Peg`, `v921 peg`), the name is changed to VSX's spelling so the AAVSO report uses a name WebObs recognizes (a genuinely different name, such as HD 189733 for V0452 Vul, is kept for file names and plots, but the AAVSO report's NAME field uses the VSX name, because WebObs rejects a name it has no AUID for); and with frames loaded, the position is **moved to the frames' date** using the star's Gaia DR3 proper motion (HD 189733 has moved 6.7″ since 2000). Without frames, or if Gaia doesn't answer, the position stays at epoch 2000 and Comp Stars applies the correction. To set the target by clicking it on an image, use **Pick Target** in the [Field Viewer](#field-viewer) — a picked position is kept for the frames' date and never corrected twice. |
@@ -100,8 +103,8 @@ for exoplanet transit work.
 
 ### Pre-flight checks
 
-Before spending any time on catalog queries, Comp Star Selection checks two things
-and stops with a dialog if either fails:
+Before spending any time on catalog queries, Comp Star Selection checks three things
+and stops with a dialog if any fails:
 
 - **Plate solve required** — if fewer than half the frames in the Target Directory
   have a WCS solution, there's nothing for the pipeline to project comp stars onto.
@@ -119,6 +122,10 @@ and stops with a dialog if either fails:
   says why. If you hit this, check Target Name/RA/Dec on the Data tab against what
   this dataset actually is, and consider that other frames in the same folder may
   have the same stale header.
+- **Target outside the image** — the target can be close enough to the frame's pointing
+  to pass the check above and still fall outside the image itself (the dataset simply
+  doesn't cover it). The dialog gives the target's position and the pixel it falls on,
+  so you can see how far outside the frame it is.
 
 ### What it queries, and why
 
@@ -137,7 +144,9 @@ and stops with a dialog if either fails:
 2. **AAVSO VSP** (Variable Star Plotter) [4] — AAVSO's own vetted comparison-star
    sequences, when one exists for the field. Always queried alongside Gaia.
 3. **APASS DR9** [5] — an all-sky photometric survey (Johnson B/V, Sloan g'/r'/i'),
-   used to fill in magnitudes for Gaia-only candidates.
+   used to fill in magnitudes for Gaia-only candidates. It is fetched from VizieR
+   (Strasbourg); when that server doesn't answer, from the Harvard VizieR mirror instead,
+   and the session log says which was used.
 4. **Gaia GSPC** synthetic photometry [3] — Gaia's own synthetic magnitudes derived
    from its low-resolution spectra, generally the most precise catalog source
    available (~0.005–0.015 mag).
@@ -146,6 +155,11 @@ and stops with a dialog if either fails:
    varies itself).
 
 ### Selection criteria
+
+![Comp-star selection: catalogs, filters, scoring, image check, magnitude source](Docs/images/comp_selection_flow.png)
+
+*The whole selection in five steps; each is described below. If a run ends with "No
+candidates", the Pipeline Log shows how many stars each step kept.*
 
 Candidates are scored and ranked on:
 
@@ -159,8 +173,10 @@ Candidates are scored and ranked on:
   1.4. Gaia photometry must also be reasonably precise (flux/error > 200), and the
   star must fall within −2 to +3 mag of the target's G. AAVSO VSP stars are not held
   to the RUWE limit (they are already vetted); a high RUWE only lowers their score.
-- **Isolation** — excluded if a brighter neighbor is too close (the exclusion radius
-  scales with the neighbor's brightness)
+- **Isolation** — excluded if any Gaia star brighter than G 17 lies within 15″ (10″ when the
+  frame's NSTARS header reports more than 500 stars), whether it is brighter or fainter than the candidate. For neighbors
+  brighter than G 12 the radius grows by 30″ per magnitude, so a very bright star keeps
+  comps well away. (If every candidate fails, the check is relaxed and the log says so.)
 - **Centrality** in the field of view
 - A **+0.10 bonus** for AAVSO VSP stars, since they're independently vetted; valid VSP
   stars also fill the comp list first, then Gaia candidates fill the remaining places
@@ -197,7 +213,7 @@ this order:
    source that ignores your actual observation filter (it always estimates V), so
    if you're shooting in a non-V filter and a comp star falls through to this tier,
    its magnitude may not perfectly match your bandpass. The pipeline log and the
-   Comp Stars grid show `MagSource` per star so you can see when this happened.
+   Comp Stars grid's **Mag Src** column show the source per star so you can see when this happened.
 
 ### Controls
 
@@ -320,9 +336,11 @@ An overview of the pipeline itself:
    error reflects genuine per-frame measurement noise rather than inter-catalog
    disagreement.
 5. **Weighted-median combination** — the final magnitude for each frame is the
-   bias-corrected, SNR-weighted median across all comps; the uncertainty is the
-   weighted MAD across comps (or a photon-limited estimate if only one comp was
-   usable that frame).
+   bias-corrected, SNR-weighted median across all comps. The uncertainty (MERR) always
+   combines two parts, as AAVSO's VPhot does: how much the comps disagree with each
+   other that frame (weighted MAD with 3 or more comps, weighted standard deviation with
+   2, none with 1) and the target's own photon noise (1.0857 / its S/N, including sky
+   and read noise): MERR = √(comp disagreement² + photon²). See Appendix A.
 6. **Sigma-clipping** — outlier frames (3σ, 2 passes) are flagged rejected rather
    than deleted, so you can still see them in the frame-by-frame grid.
 7. **Centroid-drift rejection** — the local-centroid refinement in step 2 is a
@@ -342,6 +360,9 @@ An overview of the pipeline itself:
    fields — an isolated target's centroid should never legitimately drift anywhere
    near 6px, so this is invisible in normal use. Rejected frames show up in the
    frame-by-frame grid with reason "target centroid drifted N.Npx from WCS position".
+   When a run measures the target at the comp-anchored position instead (step 2), the
+   target's own centroid isn't used, so its frames are measured there rather than
+   rejected for drift.
 8. **Nearby-star warning** — a complementary, non-blocking check for the case a
    neighbor is close enough to blend into the target's photometry without pulling
    the centroid past the 6px threshold in step 7. If the target's own
@@ -354,8 +375,9 @@ An overview of the pipeline itself:
    present even after that defense, since a wide or partial blend can survive it.
 
 **PSF Fit** follows the same steps from step 3 on, but measures each star by fitting a
-model of the star's shape (an empirical PSF, built from bright isolated stars and
-rebuilt every few frames, Settings → PSF Fit) instead of summing an aperture, fitting
+model of the star's shape (an empirical PSF, built from bright isolated stars — once
+for the whole run by default, or rebuilt every N frames if set in Settings → PSF Fit)
+instead of summing an aperture, fitting
 the target's close Gaia neighbors at the same time [10][17]. A per-star aperture
 correction puts every star on the same scale (Appendix D). Frames where the target's
 fit is unreliable — too poor a fit (qfit), signal below the S/N floor, or a fit that
@@ -377,11 +399,15 @@ Appendices B, D and E for when to use it.
   tabulates, for each size, the target's drift over the run, its scatter and its
   point-to-point noise next to the same numbers for the comps (each comp measured
   against the others). If the comps' drift changes with size as much as the target's,
-  the change is a measurement effect, not the star. **Target level (vs 1.0×)** shows
-  the target's median magnitude at each size and how far it is from the 1.0 × FWHM
-  aperture's (or the listed size closest to 1.0 ×); *neighbor?* marks a size more than 0.10 mag off (see
+  the change is a measurement effect, not the star. The window measures the sizes in its
+  **Multipliers** box (default 1.3, 1.7, 2.2, 2.7, 3.2 × FWHM) plus Auto. **Target level
+  (vs 1.0×)** shows the target's median magnitude at each size and how far it is from the
+  1.0 × FWHM aperture's — or, when 1.0 isn't listed, the listed size closest to it (1.3 ×
+  with the default list; add 1.0 to the list to compare against 1.0 × itself). *neighbor?*
+  marks a size more than 0.10 mag off (see
   [How Aperture Sweep chooses a size](#how-aperture-sweep-chooses-a-size-batch-and-automator)).
-  This window never picks a size for you. **Use Selected Size** applies the chosen row and
+  Two charts under the table plot the drift and the scatter against aperture radius, the
+  target in blue and the comps' median in orange. This window never picks a size for you. **Use Selected Size** applies the chosen row and
   closes the window; **Save CSV** writes the table.
 - **Aperture Preview** draws the aperture (yellow) and the inner and outer
   edges of the annulus (blue) at true scale on the reference frame, around the target and every
@@ -411,9 +437,7 @@ listed). Because sizes are multiples of each night's FWHM, they follow the seein
 broad range covers bright and faint stars, sparse and crowded fields. Twenty sizes take only
 about 8% longer than five, since reading each frame is the slow part.
 
-1. **Keep the sizes that measured nearly every frame** — at least 90% of the most frames any
-   size kept.
-2. **Level guard: drop the sizes that are measuring a neighbor.** For each size, VariLab takes
+1. **Level guard: drop the sizes that are measuring a neighbor.** For each size, VariLab takes
    the target's median magnitude over the run and compares it with the median at **1.0 ×
    FWHM**, which is always measured. A size whose level differs by more than **0.10 mag** is
    left out. All sizes are measured on the same frames, so a level change can only come from
@@ -421,13 +445,16 @@ about 8% longer than five, since reading each frame is the slow part.
    magnitude between 0.8 × and 2.7 × FWHM (M15's V0804: +0.03 at 0.8 ×, −0.09 at 2.7 ×), while
    a neighbor's light moves it by tenths of a magnitude or more. The reference is a fixed size,
    not the smallest one listed, so the guard gives the same answer whatever list you use.
+2. **Of those, keep the sizes that measured nearly every frame** — at least 90% of the most
+   frames any of them kept.
 3. **Of the rest, use the size with the lowest point-to-point scatter in the target's light
    curve.** Point-to-point scatter compares each frame with the next, minutes later, so it
    measures noise in the aperture (sky, neighbor light, centering), not the star's
-   variability, which barely changes between consecutive frames. Sizes within 0.5 mmag count
-   as a tie, and a tie goes to the smaller aperture.
+   variability, which barely changes between consecutive frames. The scatter is compared
+   rounded to the nearest 0.5 mmag; sizes that round to the same value count as a tie, and a
+   tie goes to the smaller aperture.
 
-Why step 2 is needed: a larger aperture around a blended star takes in more of the brighter
+Why step 1 is needed: a larger aperture around a blended star takes in more of the brighter
 neighbor. The neighbor doesn't vary, so the light curve gets *quieter* — the lowest scatter of
 all — while the reading is mostly the neighbor's. Without the guard, the sweep would pick
 exactly that size.
@@ -472,8 +499,10 @@ inside the star's known range.
   star's magnitude is correlated against per-frame FWHM (a good comp is non-variable,
   so its own magnitude *is* its residual); the target's magnitude is first detrended
   against a binned phase-fold (skipped if the period search's best power is too low to
-  trust) before the same correlation is run on what's left. Any star with a
-  statistically significant correlation (p < 0.01) is flagged — a bold warning on this
+  trust) before the same correlation is run on what's left. A star is flagged when the
+  correlation is both statistically significant (p < 0.01) and reasonably strong
+  (|r| ≥ 0.3) — with many frames, even a tiny correlation is "significant", so
+  significance alone would flag most stars — a bold warning on this
   tab, in the AAVSO NOTES field, and as its own sheet in the Excel report (always
   present, even with zero rows, so its absence is a checked-and-clean result rather
   than ambiguous with "never checked"). See Appendix B for why this check exists and
@@ -494,14 +523,21 @@ inside the star's known range.
 - Two plots: **Light Curve** and **Phase-Folded Light Curve** — rendered in a plain
   matplotlib-style look (white background, tomato error bars) matching the style of
   EXOTIC's own `Stellar_Variability.png` output. When Aperture and PSF Fit are both run
-  on the same folder in one session and their mean magnitudes agree within 0.1 mag, both
+  on the same folder in one session and their median magnitudes agree within 0.1 mag, both
   Stellar Variability plots are drawn on the same axes so their scatter can be compared
-  fairly.
-- **Apply color transformation (TRANS=YES)** — uses the most recent calibration for
-  this filter from the [Transforms tab](#7-transforms-tab--color-term-calibration)
-  library that is valid on the observation date: adds T × (target BP−RP − mean comp
-  BP−RP) to the exported magnitudes and marks the AAVSO records `TRANS=YES`, with the
-  details in NOTES.
+  fairly. For how to judge that scatter (point-to-point scatter compared with MERR and
+  with the star's amplitude), see [Appendix F](#appendix-f-scatter-noise-and-amplitude--reading-a-light-curves-quality).
+- **Apply color transformation (TRANS=YES)** and **Setup** — choose the Setup (the
+  telescope + camera these frames were taken with, as named on the
+  [Transforms tab](#7-transforms-tab--color-term-calibration)); with only one setup in
+  the library it is chosen for you, and the choice is remembered (Batch Process uses it
+  too). VariLab uses the most recent library calibration with **the same filter and the
+  same Setup ID** that is valid on the observation date: it adds T × (target BP−RP − mean
+  comp BP−RP) to the exported magnitudes and marks the AAVSO records `TRANS=YES`, with the
+  details in NOTES. If no calibration matches — another setup, another filter, or only
+  calibrations made after the observation date — nothing is applied (the records stay
+  `TRANS=NO`) and the line under the checkbox says why. A color term belongs to one
+  setup, so VariLab never borrows another setup's.
 - **Vet Magnitude** — on demand (needs the network): checks each run's median magnitude
   against AAVSO AID observations in the same band and against the target's Gaia
   magnitude transformed to that band [16] (Gaia covers bands AID has no data in; about
@@ -519,15 +555,16 @@ PsfFit_1`) — the target name, observing date, and photometry mode are all in
 the folder name so an Aperture run and a PSF Fit run on the same target/night
 are never mistaken for the same result without opening either one. The
 trailing number still disambiguates repeat runs of the same target/night/mode
-combination. Each filename also still carries its own `{yyyyMMdd_HHmmss}`
-timestamp, and the Status line reports exactly where the files were saved.
+combination. Each filename also still carries its own `{yyyyMMdd_HHmmss_fff}`
+timestamp (to the millisecond), and the Status line reports exactly where the files were saved.
 
 **If a run fails** at any stage — Comp Stars, Photometry, or Results — instead
 of a `VariLab_Results_...` folder, a `VariLab_FAILED_{Target}_{ObsDate}_
 {Mode}_N` folder appears in the same place, containing a single
 `failure_reason.txt` with the specific reason (e.g. no comparison stars
 found, every frame rejected for centroid drift, too few accepted frames to
-fold a light curve). This is the only record of a failed run — check here
+fold a light curve). `{Mode}` is `Aperture` or `PsfFit`, or `CompStars` / `Lookup` when
+the run stopped before either method ran. This is the only record of a failed run — check here
 before assuming a missing results folder means the target simply wasn't
 tried yet.
 
@@ -610,7 +647,39 @@ per-night exports rather than from one run.
   appear in a list: select one and **Remove Selected** to drop just that file, or
   **Clear Loaded** to start over. The target name and filter are read from the files
   themselves (the AAVSO `NAME` / `FILT` columns); loading files for more than one target
-  warns you.
+  warns you. Loading, removing or clearing files clears every result on the tab (period,
+  plots, VSX comparison, Blazhko, multi-frequency, type suggestion), since they no longer
+  match the data.
+- **Add AAVSO Data** — adds other observers' photometry of the star from the AAVSO
+  International Database, so the period is measured over years instead of a handful of
+  your own nights. Set **Star** (its VSX name; filled in from your loaded files), **Band**
+  (filled in from your files, usually V) and **Years back**, then click **Add AAVSO Data**.
+  You can also type a star name with nothing loaded and analyze AAVSO data alone.
+  - Only CCD, DSLR and photoelectric observations in that band are used. Visual
+    estimates, "fainter than" limits and observations AAVSO flags as discrepant are left
+    out, and so are observers with fewer than 10 points.
+  - **Skip my observations** (on by default) leaves out data under your AAVSO observer
+    code from the Data tab, so nights you already loaded from your own files aren't
+    counted twice.
+  - Each observer becomes **one file** in the list, so you can drop an observer whose data
+    look wrong with Remove Selected. The file name gives the band, the observer code and
+    the dates observed (UTC), e.g. `RR Lyr_V_AID_SKUB_2026-01-31_to_2026-08-16_aavso.txt`;
+    a comment line inside the file adds the JD range and the number of points and nights. **Align night-to-night zero points** is turned on
+    automatically once more than one file is loaded, because each observer's calibration differs by a few hundredths of a
+    magnitude or more.
+  - The status line says how many points and observers were added and how many were left
+    out and why. When nothing can be added (no AAVSO data for the star, none in that band,
+    or the download failed), a popup says so. If the band has nothing, it lists the bands
+    AAVSO does have (for example,
+    many faint cluster variables have only unfiltered CV data, which shouldn't be mixed
+    with V).
+  - The downloaded files are kept under `%AppData%\VariLab\AAVSO Data`. **Delete AAVSO**
+    deletes all of them: they are taken out of the list and deleted from disk, including
+    downloads from earlier sessions (they can be downloaded again any time). Your own
+    files are never deleted and stay in the list. To drop just one observer, select it and
+    use **Remove Selected**, which takes a file out of the list without deleting it.
+  - Example: RR Lyr, V, 2 years back: 6,422 points from 6 observers; the adopted period
+    0.566783 d agrees with VSX's 0.566775 d to 15 parts per million.
 - **Preset + Target type** — pick a **Preset** to set the search range for a variable
   class (RR Lyrae 0.2–1.2 d, δ Scuti / short-period 0.02–0.3 d, Cepheid 1–100 d,
   Eclipsing binary 0.1–100 d, Long-period 10–1000 d, or **Custom** to set Min/Max
@@ -635,7 +704,10 @@ per-night exports rather than from one run.
   maximum light, and the Fourier parameters (R21/R31/φ21/φ31). The tab shows the three
   periodograms (each with its method's peak marked), the phase-folded light curve with
   the Fourier model overlaid, and — beside it — the curve folded at **2×P** so you can
-  confirm single- vs double-cycle structure by eye. If the loaded baseline is too short
+  confirm single- vs double-cycle structure by eye. **Hover over a point** on either fold
+  to see its phase, magnitude, date and time (UTC) and where it came from: the AAVSO
+  observer code for Add AAVSO Data points, otherwise the file name. That way an outlying
+  observer or night can be found and removed from the list. If the loaded baseline is too short
   to span ~2 cycles of the shortest period searched, the run is **refused** with a clear
   message instead of returning a spurious period.
 - **Band and alignment** — when the files contain more than one filter, a **Band**
@@ -643,8 +715,8 @@ per-night exports rather than from one run.
   bands). **Align night-to-night zero points** fits one constant offset per night/file
   together with the light-curve model and removes it before the final search — useful
   when nights were calibrated slightly differently (different comps, Aperture vs PSF).
-  The checkbox sits just below Preset. It also removes any real night-to-night change in
-  mean brightness, so run both ways and trust what appears in both; Check Blazhko always
+  The checkbox sits just below Preset and is **on by default**. It also removes any real
+  night-to-night change in mean brightness, so run both ways and trust what appears in both; Check Blazhko always
   does this itself, whichever way the checkbox is set. Aligned magnitudes are for
   analysis only, not for AAVSO reports.
 - **Sampling-alias warnings** — the result says whether the period could be confused
@@ -674,7 +746,31 @@ per-night exports rather than from one run.
   panels) and a folded PNG (phase-folded + model overlay alongside the 2×P alias
   check), plus a frequency CSV when multi-frequency analysis found any. Every result is
   also written to the session log (Tools → Diagnostics) as it finishes, whether or not
-  you save.
+  you save. Save Results is disabled while an analysis is running (Analyze Period, Find
+  Frequencies, Check Blazhko or a batch); so are Load Files, Load Folder, Remove Selected,
+  Clear Loaded and Add AAVSO Data.
+- **Batch Mode** (in the Data source row, after Load Folder) — analyzes many targets in one go. Pick a **parent folder**, then the
+  folder to save the results into.
+  - Each **subfolder** of the parent folder is one target: all the AAVSO exports anywhere
+    beneath it are analyzed together. AAVSO exports lying directly in the parent folder are
+    grouped by target name.
+  - A data set is analyzed only if **every file names the same target** (the `NAME`
+    column). One with more than one target is skipped, and the summary lists its files and
+    the targets found in each.
+  - Each data set starts from an empty list, exactly as **Clear Loaded**, is analyzed with
+    the tab's current settings (Preset, Target type, Min/Max period, Align night-to-night
+    zero points) and is saved as **Save Results** would, in its own subfolder of the output
+    folder. When a data set has more than one band, the band with the most points is
+    analyzed.
+  - **Batch Mode does not add AAVSO data.** It analyzes only the files in the folders.
+    To include other observers' photometry from the AAVSO database, analyze that target
+    manually: load its files, then use **Add AAVSO Data**.
+  - The status line shows which data set is running; **Cancel Batch** (or Cancel) stops the
+    batch, and data sets already finished stay saved.
+  - At the end a short popup gives the counts (done, skipped, failed, not run) with an
+    **Open Summary** button. The summary lists every data set with its adopted period or
+    the reason it wasn't analyzed, and is saved in the output folder as
+    `PeriodAnalysis_Batch_<date>_<time>.txt`.
 
 ### Comparison with published values
 
@@ -803,10 +899,18 @@ main frequency f0 and its harmonics, where f_B = 1 / Blazhko period [20][21][22]
   sinusoid fitted to the group amplitudes (approximate when there are few groups).
 - **Times of maximum light (O−C)** — every cycle whose maximum the data cover (points on
   both sides of the peak, 7+ within ±0.06 P) is timed with a parabola fit, and compared
-  with the Period Analysis ephemeris. When Blazhko modulation was found, O−C and the
+  with the Period Analysis ephemeris. When a robust Blazhko detection was made (found both
+  with and without zero-point alignment), O−C and the
   magnitude at maximum are plotted against Blazhko phase: a wave in both is the Blazhko
   signature, found independently of the frequency method. Otherwise they are plotted
   against time, where a curve means a slow period change.
+
+![How to read O−C plotted against time: flat, sloped and curved patterns](Docs/images/oc_patterns.png)
+
+*Reading O−C against time (schematic). **A:** scattered around zero — the period is right.
+**B:** a straight slope — the period is slightly off; the slope's direction says whether it
+is too short (points rise) or too long (points fall). **C:** a curve — the period itself is
+changing. A Blazhko star plotted against Blazhko phase shows a wave instead.*
 
 **Save Results** writes these plots as PNG files and the data behind them (side peaks,
 per-phase values, the per-phase light curves, the timed maxima, the residual spectrum) as
@@ -833,7 +937,7 @@ observations [40][42].
 
   with 3σ clipping, and a bootstrap uncertainty for T [41]. Stars whose Gaia BP−RP color is
   contaminated by a neighbor are left out, using Gaia's BP/RP flux-excess test (corrected
-  excess C* more than 3σ from zero) [45]. Warnings appear for too few stars or too narrow
+  excess C* more than 3σ from zero) [16]. Warnings appear for too few stars or too narrow
   a color range. Supported filters: B, V, R/Rc, I/Ic, Sloan g, r, i, z
   (SG, SR, SI, SZ), and **CV** — a clear (unfiltered) setup reduced to V, calibrated
   against Gaia V. A clear passband has a much larger color term than a V filter, so the
@@ -852,9 +956,9 @@ observations [40][42].
   transformed record state that the color is Gaia's catalog color.
 - **Where to calibrate** — the tab lists suggested fields with J2000 coordinates, best
   evening months and tips: NGC 188 (00 47 11.5 +85 14 38), Landolt SA 92, 95, 98, 101, 104,
-  107, 110 and 113 (centers of Landolt's standard stars) [46], M67 (08 51 23.0 +11 48 50)
-  [48] and NGC 7790 (23 58 27.1 +61 12 36); NGC 188 and NGC 7790 are also Stetson
-  standard fields [47]. These papers are why the fields are good choices; the standard
+  107, 110 and 113 (centers of Landolt's standard stars) [45], M67 (08 51 23.0 +11 48 50)
+  [47] and NGC 7790 (23 58 27.1 +61 12 36); NGC 188 and NGC 7790 are also Stetson
+  standard fields [46]. These papers are why the fields are good choices; the standard
   magnitudes VariLab uses still come from Gaia DR3 synthetic photometry. Any field works if it has 50+ unsaturated, well-separated
   stars at G ≈ 10–16 spanning BP−RP ≈ 0.3–2.0 and passes the checks below.
 - **Validation checks** — the surveys show that the method works for their instruments;
@@ -873,9 +977,11 @@ observations [40][42].
 
   ✓ = passed, ⚠ = problem, – = not tested yet. The results are saved with the calibration
   (the `checks` field of the calibration file) and written to the session log.
-- **Library** — **Add to Library** keeps the calibration. The Results tab's *Apply color
-  transformation* uses the most recent calibration for the run's filter that is valid on
-  the observation date: it adds Δ = T × (target BP−RP − mean comp BP−RP) to the exported
+- **Library** — **Add to Library** keeps the calibration. Give each telescope + camera its
+  own **Setup ID** and use it every time: the Results tab's *Apply color transformation*
+  uses only a calibration whose Setup ID matches the Setup chosen there and whose filter
+  matches the run, the most recent one valid on the observation date, and applies nothing
+  otherwise. It adds Δ = T × (target BP−RP − mean comp BP−RP) to the exported
   magnitudes — the ensemble form of the correction [42] — and marks the AAVSO records
   `TRANS=YES`, with the details in NOTES.
 - **Calibration files** — **Save Calibration File** / **Import Calibration File** share a
@@ -988,8 +1094,10 @@ between steps (switching tabs, waiting, re-entering the next target by hand).
   valid 0.1–10 e⁻/ADU value; RDNOISE/READNOIS) or be entered manually — use Manual when
   your camera writes GAIN as a gain *setting* (e.g. 56) rather than e⁻/ADU. Profiles can
   be saved and activated.
-- **PSF Fit** — how often the star-shape model (ePSF) is rebuilt during a run (0 = one
-  model for the whole run), so it follows changes in seeing and focus.
+- **PSF Fit** — how often the star-shape model (ePSF) is rebuilt during a run. The default,
+  0, builds one model from the reference frame for the whole run. A value like 40–50
+  rebuilds it every that many frames, so it follows changes in seeing and focus through
+  the night, at the cost of a little extra processing time.
 - **Performance** — how many frames Aperture and PSF Fit process at once (up to this
   computer's core count). More is faster on many-core machines with fast disks; test on
   your own computer.
@@ -1015,8 +1123,9 @@ file (useful with Help → Submit Feedback); earlier sessions' logs can be opene
   extinction coefficients, or all-sky photometry.
 - No variable-star sequence generator (for fields with no existing AAVSO chart).
 - Batch Process (see [above](#8-batch-process)) runs multiple targets
-  sequentially, but not concurrently, and there's no live-monitor mode (new
-  frames arriving during a run).
+  sequentially, but not concurrently. The Automator waits for a night's frames and
+  processes them all at a set time; there's no live mode that measures each frame as
+  it arrives.
 - The Results tab's single-night period search reports only the best period and its
   power, with no uncertainty — use Period Analysis (multi-night, with uncertainties and
   significance) for a period you intend to report.
@@ -1097,11 +1206,14 @@ VariLab does not currently implement. This is a real, documented limitation of t
 method, not a defect to keep chasing with parameter tuning.
 
 **Update (1.6.0):** several genuine PSF Fit problems found since were fixed: the ePSF
-template is now rebuilt per block of frames around each frame's own positions and no
-longer oversampled for well-sampled stars (which had made fits unstable), a per-star
-aperture correction puts every star on the same scale, the target's neighbors now come
-from a complete Gaia search around the target (only neighbors within 2 mag of the target
-are fitted), and runs over ~200 frames no longer hang. On M15 test data PSF Fit's scatter
+template is no longer oversampled for well-sampled stars (that had made it lumpy and the
+fits unstable, with single frames jumping by up to ~0.5 mag), and when the optional
+periodic rebuild is used, each block is now built around that frame's own positions; a
+per-star aperture correction puts every star on the same scale; the target's neighbors
+now come from a complete Gaia search around the target — only neighbors within 15″ and
+no more than 2 mag fainter than the target are fitted, at most 12 (those that spill the
+most light onto it), and neighbors Gaia lists without a G magnitude are never added to
+the fit; and runs over ~200 frames no longer hang. On M15 test data PSF Fit's scatter
 is now at or below Aperture's. The structural limit above — a very close, bright neighbor
 whose light can be split more than one way — is unchanged.
 
@@ -1126,7 +1238,8 @@ whose light can be split more than one way — is unchanged.
   the phase of maximum light. For a target where amplitude will never be trustworthy
   by any method (a genuinely close, bright neighbor), epoch-of-maximum timing may still
   be a usable, robust measurement — a fundamentally different thing to optimize for
-  than amplitude/mean-mag accuracy.
+  than amplitude/mean-mag accuracy. **Implemented in 1.6.0**: Period Analysis times
+  every covered maximum and plots O−C (see [Blazhko check](#blazhko-check)).
 
 ---
 
@@ -1200,6 +1313,13 @@ from it.
   speed audit, a completely unrelated discovery that AAVSO had quietly moved two of the
   URLs this app's own comp-star pipeline depends on, silently degrading every affected
   run for some time before anyone noticed.
+- **1.6.0 PSF Fit fixes, tested on M15 (2026)**: building the star model without
+  oversampling cut single-frame jumps from up to 0.49 mag to under 0.06 mag, brought PSF
+  Fit's scatter to or below Aperture's and made runs about 9× faster; limiting the fitted
+  neighbors to those no more than 2 mag fainter brought V0821's PSF−Aperture difference from
+  −0.40 to −0.03 mag; and the per-star aperture correction removed offsets of several
+  hundredths of a magnitude (one target sat 0.06 mag off its Aperture result). These
+  results are from M15 frames; the NGC 5139 cases above predate them.
 
 ---
 
@@ -1224,6 +1344,15 @@ Its one weakness: the circle can't tell whose light is whose, so if another star
 close to your target, some of that neighbor's light falls inside the circle and gets
 counted as the target's. In an empty field that never happens; in a crowded field (like
 a globular-cluster core) it can.
+
+![Aperture and sky ring on an isolated star (V0804 Peg) and a blended star (V0953 Peg), M15](Docs/images/aperture_annulus.png)
+
+*VariLab's Auto sizing drawn to scale on one M15 frame: the yellow aperture is 1.7 × FWHM,
+the blue sky ring 3 to 5 × FWHM. **A:** V0804 is alone in its circle. **B:** next to V0953
+a neighbor's light spills into the circle and is counted as V0953's — the case where a
+smaller aperture or PSF Fit helps (see the Aperture Sweep figure in §4). The sky ring may
+hold other stars too; the sky level is a clipped median, which leaves most of their light
+out.*
 
 ### PSF Fit — the shape method
 
@@ -1253,8 +1382,9 @@ the real shape directly from your own image — and that's an **ePSF**, an *empi
 (empirical = measured from the data, not assumed). VariLab builds its ePSF by finding a
 few dozen bright, isolated, unsaturated stars in the reference frame and averaging them
 into one template of exactly what a star looks like in that image, then fits that
-template to the target and its neighbors. On long runs the template is rebuilt every few
-frames (Settings → PSF Fit) so it follows changes in seeing through the night. It's a bit
+template to the target and its neighbors. By default one template serves the whole run;
+Settings → PSF Fit can rebuild it every N frames (40–50 is a good value) so it follows
+changes in seeing through the night. It's a bit
 like learning a person's handwriting from many samples so you can read a smudged word
 they wrote — rather than assuming everyone writes in the same standard font.
 
@@ -1271,6 +1401,12 @@ ratio of circle brightness to fit brightness as **one fixed correction for the w
 Each star's absolute level is corrected, while the PSF fit's frame-to-frame precision and
 its handling of neighbors are kept. The correction applied to each star is listed in the
 session log.
+
+The **target** gets the comparison stars' median correction, not its own. A circle around a
+target in a crowded field also takes in faint stars the fit didn't include and a crowded
+sky, so its own ratio is unreliable: on NGC 5139 it made crowded targets read 0.2–0.4 mag
+too faint. The comparison stars are isolated by selection, so theirs can be trusted. The
+log still shows what the target's own correction would have been.
 
 ### Which should I use?
 
@@ -1312,8 +1448,8 @@ could not cleanly separate it.
   pair only about one FWHM apart is still hard, and any residuals show up as **extra
   scatter**. So the PSF curve can look noisier even though it is attempting the more correct
   measurement — and its larger error bars are honest. (Since v1.6.0, PSF Fit's template is
-  rebuilt periodically and fits much more stably; on M15 test data its scatter is at or
-  below Aperture's.)
+  no longer oversampled for well-sampled stars, and it fits much more stably; on M15 test
+  data its scatter is at or below Aperture's.)
 
 **Takeaway:** "smoother" is not the same as "more accurate." For an isolated, well-exposed
 star, Aperture's simplicity wins on precision. For a known-blended target, PSF Fit is the
@@ -1322,6 +1458,102 @@ carrying a zero-point / amplitude bias, and check whether a close neighbor exist
 
 Sources: PSF fitting in crowded fields, Stetson 1987 [17]; aperture photometry and its
 signal-to-noise, Howell 1989 and the *Handbook of CCD Astronomy* [18] — see
+[References](#references).
+
+## Appendix F: Scatter, noise and amplitude — reading a light curve's quality
+
+"Scatter" can mean several different things, and they are easy to mix up. All of them
+measure how far points spread out, but they measure it against different things, so they
+answer different questions. All are in **magnitudes** (0.024 mag = 24 mmag).
+
+![Scatter vs noise: V0804 Peg, M15, 2026-10-29](Docs/images/scatter_vs_noise.png)
+
+*V0804 Peg (an RR Lyrae star), M15, 2026-10-29, Aperture, 73 frames over 4.1 hours.*
+**A:** the light curve. Each point's error bar is its MERR. The orange line is a smoothed
+trend (an 11-point running median), standing in for the star's real change. The grey band
+is the night's average ± the total spread. **B:** four numbers worked out from those same
+73 points.
+
+### The four numbers
+
+- **Total spread** (here 0.071 mag) — the standard deviation of every point around the
+  night's average. For a constant star this is the noise. For a variable star it is mostly
+  the star itself brightening and fading, so it says little about data quality.
+- **Scatter about the trend** (0.033) — the spread around a smoothed curve. Most of the
+  real change is removed; what is left is noise plus any change too fast for the
+  smoothing to follow (such as an RR Lyrae's rapid rise).
+- **Point-to-point scatter** (0.024) — how much each point differs from the one before it.
+  VariLab takes the difference between each pair of consecutive points, measures how
+  widely those differences spread around their typical (median) value using the median
+  absolute deviation (so a few wild points don't inflate it), multiplies by 1.4826 to turn
+  it into a standard deviation, and divides by √2 because each difference contains the
+  noise of two points. The result is the noise on a single point. Consecutive frames are only minutes
+  apart, so the star barely changes between them, and this number is close to the true
+  noise even for a variable star. Aperture Sweep uses it to choose an aperture size (see
+  [How Aperture Sweep chooses a size](#how-aperture-sweep-chooses-a-size-batch-and-automator)).
+- **MERR** (median 0.019) — the uncertainty VariLab writes for each point in the AAVSO
+  file. It combines two parts: the target's *predicted* photon noise (from the star and
+  sky counts and the detector's gain and read noise) and how much the comp stars disagree
+  with each other in that frame — MERR = √(comp disagreement² + photon²), the same formula
+  AAVSO's VPhot uses (see [Photometry step 5](#4-photometry-tab)). It is what the noise
+  should be if nothing else is going wrong.
+
+### Noise is what is left after calibration
+
+Dark frames, bias and flats remove the parts of the signal that are the *same* in every
+frame: the bias offset, average dark current, amp glow, hot pixels and vignetting. They
+cannot remove the parts that are *random* in every frame: read noise (a fresh random error
+each time the sensor is read out), the random fluctuation of the dark current, and the
+photon noise of the star and sky themselves. Those random parts are what MERR estimates.
+The master dark carries a little noise of its own; with 15 or more frames it adds only a
+few percent to the read noise and, being the same in every frame, adds almost no
+frame-to-frame scatter.
+
+### Scatter is not amplitude
+
+**Amplitude** is the star's full swing from brightest to faintest over a whole cycle. It
+is not the total spread: a standard deviation is only about a third of the peak-to-peak
+range for a smooth light curve. Nor is it the highest point minus the lowest point of one
+night: noisy points stick out past the true curve on both ends, and one night usually
+covers only part of a cycle (an RR Lyrae period is 13–16 hours; the night above covers a
+quarter of V0804's). To measure amplitude, fold several nights on the period in
+[Period Analysis](#6-period-analysis-experimental) and read the peak-to-peak of the fitted
+curve. Published ranges in VSX are measured that way.
+
+### Judging the scatter
+
+There is no single "good" value of scatter: what is achievable depends on the star's
+brightness, the telescope, the exposure and the field, and AAVSO sets no maximum — it asks
+for honest uncertainties. So rather than judging scatter against a fixed number, compare it
+with two things from the same data: the noise the photons predict (MERR) and the size of the
+signal (the star's amplitude).
+
+**1. Point-to-point scatter compared with MERR**
+
+| Scatter ÷ MERR | Meaning |
+|---|---|
+| about 0.8 – 1.3 | The photometry is as good as the photons allow. The error bars are honest. |
+| 1.3 – 2 | Some noise MERR doesn't account for: seeing changes, neighbor light, comp-star differences or flat-field errors. Common in crowded fields, and acceptable. |
+| above 2 | Something specific is wrong. Check for a blended neighbor (see [Appendix E](#appendix-e-why-an-aperture-curve-can-look-cleaner-than-psf-fit-in-a-crowded-field)), the crowding flags and the Aperture Sweep's level guard. |
+| below about 0.7 | MERR is too large: the error bars overstate the noise. Check the gain and read noise VariLab used (written at the end of the AAVSO NOTES). If the read noise says "app default", enter your camera's real value. |
+
+The extra noise not covered by MERR is √(scatter² − MERR²). For V0804 above that is
+√(0.024² − 0.019²) ≈ 0.015 mag.
+
+**2. Scatter compared with the star's amplitude**
+
+| Point-to-point scatter ÷ amplitude | What you can do with the data |
+|---|---|
+| below 1/10 | The light-curve shape is clear: rise time, bumps, Blazhko changes. |
+| 1/10 – 1/4 | The period and times of maximum are reliable; fine detail in the shape is not. |
+| above 1/4 | Only the period of a strong, regular signal, and only with many nights. |
+
+For an RR Lyrae with a 0.8 mag amplitude, scatter below 0.08 mag shows the shape clearly. For
+a low-amplitude star (0.1 mag) the same 0.08 mag of scatter would hide it almost
+completely.
+
+Sources: photon, sky and read noise in aperture photometry, Howell 1989 and the
+*Handbook of CCD Astronomy* [18]; AAVSO's *Guide to CCD/CMOS Photometry* [40] — see
 [References](#references).
 
 ---
@@ -1419,8 +1651,11 @@ specific design decisions is listed with each decision in
 **Photometry and crowded fields**
 - **[15]** Evans, D. W., et al. 2018, *A&A* 616, A4 — the Gaia G → Johnson V polynomial (last-resort
   comp-star magnitude). [ADS](https://ui.adsabs.harvard.edu/abs/2018A%26A...616A...4E/abstract) · [arXiv:1804.09368](https://arxiv.org/abs/1804.09368)
-- **[16]** Riello, M., et al. 2021, *A&A* 649, A3 (Table C.2) — Gaia EDR3 → Johnson-Cousins V/R/I
-  transforms (target magnitude estimate, Vet Magnitude). [ADS](https://ui.adsabs.harvard.edu/abs/2021A%26A...649A...3R/abstract)
+- **[16]** Riello, M., et al. 2021, *A&A* 649, A3 — Gaia EDR3 photometric content and
+  validation: the Gaia → Johnson-Cousins V/R/I transforms of Table C.2 (target magnitude
+  estimate, Vet Magnitude) and the corrected BP/RP flux excess C* that flags stars with
+  blended BP−RP colors (Transforms). [ADS](https://ui.adsabs.harvard.edu/abs/2021A%26A...649A...3R/abstract) ·
+  [DOI](https://doi.org/10.1051/0004-6361/202039587)
 - **[17]** Stetson, P. B. 1987, *PASP* 99, 191 — DAOPHOT: PSF photometry in crowded fields.
   [DOI](https://doi.org/10.1086/131977)
 - **[18]** Howell, S. B. 1989, *PASP* 101, 616 — two-dimensional aperture photometry, its
@@ -1447,15 +1682,12 @@ specific design decisions is listed with each decision in
 - **[44]** Masci, F. J. et al. 2019, *PASP* 131, 018003 — the Zwicky Transient Facility
   pipeline: each single-filter image calibrated with a zero point and a color term times
   the Pan-STARRS1 catalog color. [DOI](https://doi.org/10.1088/1538-3873/aae8ac) · [arXiv:1902.01872](https://arxiv.org/abs/1902.01872)
-- **[45]** Riello, M. et al. 2021, *A&A* 649, A3 — Gaia EDR3 photometric content and
-  validation; the corrected BP/RP flux excess C* that flags stars with blended BP−RP
-  colors. [DOI](https://doi.org/10.1051/0004-6361/202039587)
-- **[46]** Landolt, A. U. 1992, *AJ* 104, 340 — UBVRI photometric standard stars in the
+- **[45]** Landolt, A. U. 1992, *AJ* 104, 340 — UBVRI photometric standard stars in the
   magnitude range 11.5–16.0 around the celestial equator: the Selected Area (SA) standard
   fields. [ADS](https://ui.adsabs.harvard.edu/abs/1992AJ....104..340L) · VizieR II/183A
-- **[47]** Stetson, P. B. 2000, *PASP* 112, 925 — Homogeneous photometry for star clusters
+- **[46]** Stetson, P. B. 2000, *PASP* 112, 925 — Homogeneous photometry for star clusters
   and resolved galaxies. II. Photometric standard stars (standard fields including NGC 188
   and NGC 7790). [ADS](https://ui.adsabs.harvard.edu/abs/2000PASP..112..925S) · [arXiv:astro-ph/0004144](https://arxiv.org/abs/astro-ph/0004144)
-- **[48]** Montgomery, K. A., Marschall, L. A. & Janes, K. A. 1993, *AJ* 106, 181 — CCD
+- **[47]** Montgomery, K. A., Marschall, L. A. & Janes, K. A. 1993, *AJ* 106, 181 — CCD
   photometry of the old open cluster M67, intended in part as a general calibration of
   CCD UBVI photometry. [DOI](https://doi.org/10.1086/116628) · VizieR J/AJ/106/181

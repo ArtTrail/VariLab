@@ -35,6 +35,11 @@ public partial class PeriodAnalysisView : UserControl
                 vm.PickLightCurveFilesFunc  = PickFilesAsync;
                 vm.PickLightCurveFolderFunc = PickFolderAsync;
                 vm.PickSaveFolderFunc       = PickSaveFolderAsync;
+                vm.PickBatchFolderFunc      = PickBatchFolderAsync;
+                vm.ConfirmFunc = (title, msg, yes, no) =>
+                    TopLevel.GetTopLevel(this) is VariLab.MainWindow mw2 ? mw2.ConfirmAsync(title, msg, yes, no) : Task.FromResult(false);
+                vm.ShowInfoFunc = (title, msg) =>
+                    TopLevel.GetTopLevel(this) is VariLab.MainWindow mw ? mw.ShowInfoAsync(title, msg) : Task.CompletedTask;
             }
         };
     }
@@ -85,6 +90,23 @@ public partial class PeriodAnalysisView : UserControl
         var dirs = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
             Title         = "Select a folder to gather per-night AAVSO exports from",
+            AllowMultiple = false,
+            SuggestedStartLocation = await StartFolderAsync(top, VariLab.Services.ConfigService.Current.LastPeriodLoadFolderDirectory),
+        });
+        if (dirs.Count == 0) return null;
+        var path = dirs[0].Path.LocalPath;
+        Remember(c => c.LastPeriodLoadFolderDirectory = path);
+        return path;
+    }
+
+    /// <summary>#89 — pick the parent folder for a batch run (remembered with Load Folder's).</summary>
+    private async Task<string?> PickBatchFolderAsync()
+    {
+        var top = TopLevel.GetTopLevel(this);
+        if (top is null) return null;
+        var dirs = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title         = "Batch: select the parent folder (one subfolder per target)",
             AllowMultiple = false,
             SuggestedStartLocation = await StartFolderAsync(top, VariLab.Services.ConfigService.Current.LastPeriodLoadFolderDirectory),
         });

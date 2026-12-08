@@ -52,7 +52,7 @@
                         </StackPanel>
                     </Border>
                     <TextBlock Classes="hint" TextWrapping="Wrap" Margin="0,4,0,0"
-                               Text="Field sources: Landolt SA fields, Landolt 1992 (AJ 104, 340); NGC 188 and NGC 7790, Stetson 2000 standard fields (PASP 112, 925); M67, Montgomery, Marschall &amp; Janes 1993 (AJ 106, 181). Standard magnitudes still come from Gaia DR3 synthetic photometry. User Guide refs [46]–[48]."/>
+                               Text="Field sources: Landolt SA fields, Landolt 1992 (AJ 104, 340); NGC 188 and NGC 7790, Stetson 2000 standard fields (PASP 112, 925); M67, Montgomery, Marschall &amp; Janes 1993 (AJ 106, 181). Standard magnitudes still come from Gaia DR3 synthetic photometry. User Guide refs [45]–[47]."/>
 
                     <!-- Tips -->
                     <Border BorderBrush="#4c566a" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,6,0,0">
